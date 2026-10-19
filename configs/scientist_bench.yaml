@@ -1,0 +1,22 @@
+# Default grid of the nefi.scientist hidden-physics benchmark (docs/scientist/design.md, section 9).
+# `nefi scientist-bench` uses these values for every option that is not given on the command line.
+# This is not a `nefi run` configuration: `instance` names no registered instance, so the checks of
+# the shipped run configurations skip this file.
+instance: scientist_bench
+tasks:
+  - camera_blur
+  - camera_saturation
+  - poisson_counts
+  - nv_background
+  - thermal_psf
+  - ct_transmission
+  - holography_distance
+  - deconv_wrong_width
+conditions: [literal, oracle, scientist, one_shot, no_images, misfit_only]
+models: [claude-opus-5-5, claude-sonnet-5-5]
+seeds: 3              # seeds 0, 1, 2
+max_rounds: 6         # experiments of scientist / no_images / misfit_only (one_shot has 1)
+size: default         # "tiny" for smoke tests
+out: runs/scientist_bench
+# conditions prepared for an external coding agent (scientist-bench --prepare)
+external_conditions: [scientist]

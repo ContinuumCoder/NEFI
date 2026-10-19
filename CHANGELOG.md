@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-10-19
+
+### Fixed
+- The 0.2.0 distributions were built without the `nefi.scientist` package, its tests and its
+  documentation pages; 0.2.1 contains them.
+
 ## [0.2.0] - 2026-10-19
 
 ### Added

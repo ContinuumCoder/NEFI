@@ -7,7 +7,7 @@ type: software
 authors:
   - name: "CAB Lab, Princeton University"
     website: "https://cablab.scholar.princeton.edu"
-version: 0.2.0
+version: 0.2.1
 date-released: "2026-10-19"
 license: MIT
 repository-code: "https://github.com/CAB-Lab-Princeton/NEFI"
