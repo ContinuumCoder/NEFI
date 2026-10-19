@@ -5,6 +5,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-10-19
+
+### Added
+- **`nefi.scientist`**: an agent writes the forward model of an instrument as code, nefi inverts
+  it with part of the data held out, and an evidence packet (χ on fitted and held-out entries,
+  residual structure, parameter estimates, figures) drives the revision. Tasks with a hidden
+  truth kept in separate files, a statically validated model-file contract with bounded
+  nuisance parameters, a sandboxed experiment runner, the investigation loop with Anthropic,
+  mock and replay backends, persisted sessions for external coding agents, a lab notebook and
+  transcript per run, and the `nefi scientist-run` / `scientist-session-*` commands
+  (`pip install "nefi[scientist]"` for the Anthropic backend). Guide: `docs/scientist.md`.
+- **Hidden-physics benchmark** (`nefi.scientist.bench`): eight instruments whose brief leaves out
+  one mechanism (camera blur, saturation, Poisson counting, an NV background rate, a thermal
+  camera PSF, Beer–Lambert transmission, a holographic propagation distance, a wrong PSF width),
+  generated with independent finer simulators, with literal and oracle reference models, automatic
+  scoring (PSNR, noise-floor fit, mechanism rubric, cost), a resumable campaign runner for API-driven
+  and externally driven agents, and markdown reports (`nefi scientist-bench`, `scientist-make-task`,
+  `scientist-report`).
+- A Poisson deviance noise-floor stop for `NOISE = "poisson"` experiments, per-frame statistics
+  and multi-slice panels for data with more than two axes, and timing fields that separate agent
+  time from experiment time.
+
+### Fixed
+- Sessions in the `misfit_only` evidence mode no longer expose hold-out, residual-structure, score or
+  acceptance fields through the notebook, the transcript, the `finish`/`compare` output or the
+  figure directory; the full evidence stays in `evidence/` for the benchmark.
+- `nefi.physics.optics.transfer_function` builds its frequency grid on the device of the propagation
+  distances, so a fitted distance works on the GPU.
+
 ## [0.1.2] - 2026-10-17
 
 No code changes. The package metadata follows the project's move.

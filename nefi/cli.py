@@ -14,6 +14,12 @@ Commands (``nefi <command> --help`` for the options)::
     nefi ablate TARGET --variants a,b,c         cumulative ablation
     nefi sweep TARGET --axis lr --values ...    one-axis hyperparameter sweep
 
+    nefi scientist-run TASK_DIR [--mock]        a language model discovers the forward model
+    nefi scientist-make-task NAME --out DIR     hidden-physics benchmark task
+    nefi scientist-bench --out DIR [...]        benchmark grid; nefi scientist-report DIR
+    nefi scientist-session-init TASK_DIR --out RUN_DIR   external-agent session, then
+         scientist-session-{inspect,propose,experiment,compare,finish} RUN_DIR ...
+
 ``TARGET`` is a registered instance name (``nefi list instances``) or a config file. Two YAML
 layouts are accepted::
 
@@ -1044,6 +1050,175 @@ _CLASSES = Opt("classes", ("--classes",), str, None, "scene classes (comma list 
 _BUDGET = Opt("budget_scale", ("--budget-scale",), float, 1.0, "multiply every stage's steps")
 _BASE = Opt("base", ("--base",), str, None, "method to ablate/sweep (default: neural)")
 
+
+def _scientist(name: str) -> Callable[..., int]:
+    """A command of :mod:`nefi.scientist.cli`, imported only when it runs."""
+
+    def call(**kwargs: Any) -> int:
+        from .scientist import cli as scientist_cli
+
+        return getattr(scientist_cli, name)(**kwargs)
+
+    call.__name__ = name
+    call.__doc__ = f"nefi.scientist.cli.{name}"
+    return call
+
+
+_S_TASK = Opt("task_dir", (), str, REQUIRED, "task directory (task.yaml + data.npz)")
+_S_RUN = Opt("run_dir", (), str, REQUIRED, "session run directory")
+_S_MODEL_ID = Opt("model_id", (), str, REQUIRED, "model id, e.g. v1")
+_S_BUDGET = Opt(
+    "budget", ("--budget",), str, None, "nefi budget per experiment: quick|default|thorough|steps"
+)
+_S_SEED = Opt("seed", ("--seed",), int, None, "seed of every inversion (default 0)")
+_S_EVIDENCE = Opt(
+    "evidence", ("--evidence",), str, "full", "evidence shown to the agent: full | misfit_only"
+)
+_S_TIMEOUT = Opt("timeout", ("--timeout",), float, None, "wall-clock limit per experiment (s)")
+_S_TIMEOUT_RUN = Opt(
+    "timeout", ("--timeout",), float, None, "lower wall-clock limit for this experiment (s)"
+)
+_S_NO_HOLDOUT = Opt("no_holdout", ("--no-holdout",), bool, False, "fit every observed entry", True)
+_S_AGENT = Opt("agent_model", ("--agent-model",), str, None, "name of the agent (in outcome.json)")
+
+SCIENTIST_COMMANDS: tuple[Command, ...] = (
+    Command(
+        "scientist-run",
+        _scientist("cmd_run"),
+        "Let a language model discover the forward model of a task (nefi.scientist).",
+        (
+            _S_TASK,
+            Opt("model", ("--model", "-m"), str, None, "language model (default claude-opus-5-5)"),
+            Opt("rounds", ("--rounds",), int, None, "experiments allowed (default 6)"),
+            Opt("out", ("--out", "-o"), str, None, "root of run directories (runs/scientist)"),
+            Opt("run_dir", ("--run-dir",), str, None, "exact run directory (overrides --out)"),
+            Opt("mock", ("--mock",), bool, False, "built-in scripted agent (no API key)", True),
+            Opt("script", ("--script",), str, None, "scripted agent from a JSON/YAML file"),
+            Opt("replay", ("--replay",), str, None, "replay the model turns of a transcript"),
+            Opt("no_images", ("--no-images",), bool, False, "send no figures to the model", True),
+            _S_EVIDENCE,
+            _S_BUDGET,
+            _S_SEED,
+            _DEVICE,
+            _S_NO_HOLDOUT,
+            Opt("effort", ("--effort",), str, None, "model effort: low|medium|high|xhigh|max"),
+            Opt("max_tokens", ("--max-tokens",), int, None, "token budget of the whole run"),
+            Opt("max_wall_clock", ("--max-wall-clock",), float, None, "wall-clock budget (s)"),
+            _VERBOSE,
+        ),
+    ),
+    Command(
+        "scientist-make-task",
+        _scientist("cmd_make_task"),
+        "Generate a hidden-physics benchmark task directory.",
+        (
+            Opt("name", (), str, REQUIRED, "benchmark task name, e.g. camera_blur"),
+            Opt("out", ("--out", "-o"), str, REQUIRED, "output task directory"),
+            Opt("seed", ("--seed",), int, 0, "generator seed"),
+        ),
+    ),
+    Command(
+        "scientist-bench",
+        _scientist("cmd_bench"),
+        "Run the hidden-physics benchmark (tasks × conditions × models × seeds).",
+        (
+            Opt("tasks", ("--tasks",), str, None, "comma-separated tasks (default: all)"),
+            Opt("conditions", ("--conditions",), str, None, "comma-separated conditions"),
+            Opt("models", ("--models",), str, None, "comma-separated language models"),
+            Opt("seeds", ("--seeds",), int, None, "number of seeds (default: configuration, 3)"),
+            Opt("shard", ("--shard",), str, None, "run shard i/n of the grid", metavar="I/N"),
+            Opt("out", ("--out", "-o"), str, REQUIRED, "results directory"),
+            Opt("max_rounds", ("--max-rounds",), int, None, "experiments per investigation"),
+            Opt("mock", ("--mock",), bool, False, "scripted agent instead of the API", True),
+            Opt("size", ("--size",), str, None, "task size: default | tiny"),
+            _S_BUDGET,
+            Opt(
+                "prepare",
+                ("--prepare",),
+                bool,
+                False,
+                "prepare run directories for external agents instead of running",
+                True,
+            ),
+            Opt(
+                "collect", ("--collect",), bool, False, "collect external runs into a report", True
+            ),
+            Opt("agent_model", ("--agent-model",), str, None, "name of the external agent"),
+        ),
+    ),
+    Command(
+        "scientist-report",
+        _scientist("cmd_report"),
+        "Tables and figures of a scientist benchmark results directory.",
+        (Opt("results_dir", (), str, REQUIRED, "results directory of scientist-bench"),),
+    ),
+    Command(
+        "scientist-session-init",
+        _scientist("cmd_session_init"),
+        "Start an external-agent session: public task copy, PROTOCOL.md, notebook.",
+        (
+            _S_TASK,
+            Opt("out", ("--out", "-o"), str, REQUIRED, "run directory of the session"),
+            Opt("rounds", ("--rounds",), int, None, "experiments allowed (default 6)"),
+            _S_BUDGET,
+            _S_SEED,
+            _S_EVIDENCE,
+            _DEVICE,
+            _S_NO_HOLDOUT,
+            _S_TIMEOUT,
+            _S_AGENT,
+            Opt(
+                "no_images",
+                ("--no-images",),
+                bool,
+                False,
+                "figures are off for the agent (stated in PROTOCOL.md)",
+                True,
+            ),
+        ),
+    ),
+    Command(
+        "scientist-session-inspect",
+        _scientist("cmd_session_inspect"),
+        "Print the data statistics (JSON) and write the thumbnails figures/data_*.png.",
+        (_S_RUN,),
+    ),
+    Command(
+        "scientist-session-propose",
+        _scientist("cmd_session_propose"),
+        "Validate a model file and register it as the next v{k} (exit 1 when rejected).",
+        (
+            _S_RUN,
+            Opt("model_file", (), str, REQUIRED, "the model file (Python)"),
+            Opt("note", ("--note",), str, None, "the hypothesis in one paragraph"),
+        ),
+    ),
+    Command(
+        "scientist-session-experiment",
+        _scientist("cmd_session_experiment"),
+        "Run a registered model in the sandbox and print its evidence packet (JSON).",
+        (_S_RUN, _S_MODEL_ID, _S_TIMEOUT_RUN),
+    ),
+    Command(
+        "scientist-session-compare",
+        _scientist("cmd_session_compare"),
+        "Print all experiments, best first (JSON, then a markdown table).",
+        (_S_RUN,),
+    ),
+    Command(
+        "scientist-session-finish",
+        _scientist("cmd_session_finish"),
+        "Close the session with the chosen model and write outcome.json.",
+        (
+            _S_RUN,
+            _S_MODEL_ID,
+            Opt("summary", ("--summary",), str, REQUIRED, "what was tested and found"),
+            Opt("physics", ("--physics",), str, REQUIRED, "the discovered physics, with values"),
+            _S_AGENT,
+        ),
+    ),
+)
+
 COMMANDS: tuple[Command, ...] = (
     Command(
         "list",
@@ -1249,7 +1424,7 @@ COMMANDS: tuple[Command, ...] = (
             _VERBOSE,
         ),
     ),
-)
+) + SCIENTIST_COMMANDS
 
 
 def _dispatch(func: Callable[..., int], kwargs: dict[str, Any]) -> int:

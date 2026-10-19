@@ -149,7 +149,8 @@ def transfer_function(
     Args:
         shape: FFT grid (the padded window) ``(P1, P2)``; ``spacing``: pixel pitch.
         wavelength: vacuum wavelength (same unit as ``spacing``).
-        distances: propagation distance(s) ``z`` (negative = back-propagation).
+        distances: propagation distance(s) ``z`` (negative = back-propagation): numbers, or a
+            0-d / 1-D tensor (differentiable; the frequency grid is built on its device).
         band_limit: apply the Matsushima–Shimobaba band limit.
         evanescent: ``"drop"`` (zero) or ``"decay"`` (``exp(−2π|z| sqrt(f² − 1/λ²))``).
     """
@@ -159,8 +160,8 @@ def transfer_function(
     if evanescent not in ("drop", "decay"):
         raise ConfigError(f"evanescent must be 'drop' or 'decay', got {evanescent!r}")
     z = torch.as_tensor(distances, dtype=torch.float64).reshape(-1)
-    fx = torch.fft.fftfreq(shape[0], d=float(spacing[0]), dtype=torch.float64)
-    fy = torch.fft.fftfreq(shape[1], d=float(spacing[1]), dtype=torch.float64)
+    fx = torch.fft.fftfreq(shape[0], d=float(spacing[0]), dtype=torch.float64, device=z.device)
+    fy = torch.fft.fftfreq(shape[1], d=float(spacing[1]), dtype=torch.float64, device=z.device)
     fx, fy = torch.meshgrid(fx, fy, indexing="ij")
     w = 1.0 / wavelength**2 - fx**2 - fy**2
     prop = w > 0

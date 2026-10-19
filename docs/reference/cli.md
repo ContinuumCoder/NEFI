@@ -1,5 +1,5 @@
 ---
-description: The nefi command line — list, run, bench, bench-merge, diagnose, autotune, ablate and sweep — with every option.
+description: The nefi command line — list, run, bench, bench-merge, diagnose, autotune, ablate, sweep and the scientist commands — with every option.
 ---
 
 # Command line
@@ -159,3 +159,35 @@ Instances defined outside the package become visible to every command by importi
 that registers them: list it in `NEFI_PLUGINS` (comma-separated module names or `.py` paths), in
 the `imports:` key of a configuration file, or expose it as a `nefi.plugins` entry point of an
 installed package ([A new instance](../tutorials/04_new_instance.md)).
+
+## `nefi scientist-*`
+
+[Discover the forward model](../scientist.md): an agent proposes forward models as code and nefi
+tests them against held-out data. `nefi scientist-run` drives a language model (`--mock` runs a
+scripted agent without an API key); the session commands expose the same five steps to a coding
+agent you run yourself ([External-agent protocol](../scientist/agent_protocol.md)).
+
+```bash
+nefi scientist-run TASK_DIR [--model claude-opus-5-5] [--rounds 6] [--out runs/scientist | --run-dir DIR]
+                   [--mock | --script FILE | --replay TRANSCRIPT] [--no-images] [--evidence full|misfit_only]
+                   [--budget quick|default|thorough|STEPS] [--seed S] [--device D] [--effort high]
+nefi scientist-make-task NAME --out DIR [--seed S]        # hidden-physics benchmark task
+nefi scientist-bench --out DIR [--tasks a,b] [--conditions ...] [--models ...] [--seeds 3] [--shard i/n]
+                     [--size default|tiny] [--budget B] [--prepare | --collect] [--agent-model NAME] [--mock]
+nefi scientist-report RESULTS_DIR
+
+nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S] [--evidence full|misfit_only]
+                            [--no-images] [--timeout 900] [--agent-model NAME]
+nefi scientist-session-inspect RUN_DIR
+nefi scientist-session-propose RUN_DIR MODEL_FILE --note "hypothesis"
+nefi scientist-session-experiment RUN_DIR v1 [--timeout S]
+nefi scientist-session-compare RUN_DIR
+nefi scientist-session-finish RUN_DIR v1 --summary "..." --physics "..." [--agent-model NAME]
+```
+
+The session commands print JSON, are idempotent and exit with 0 (success), 1 (rejected model file
+or failed experiment) or 2 (refused: unknown model, no experiments left, closed session). The
+`--timeout` of `session-init` is the wall-clock limit of every experiment (default 900 s); the one
+of `session-experiment` can only lower it. `--no-images` records that the agent works without
+figures, and `PROTOCOL.md` says so. With `--evidence misfit_only` nothing the commands print
+reveals the hold-out, the residual structure, the score or the acceptance.

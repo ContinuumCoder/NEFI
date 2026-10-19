@@ -194,6 +194,9 @@ nav:
           - Auto-tuning: autotune.md
           - Edge refinement: refinement.md
           - Robustness & adaptivity: tutorials/08_robustness_and_adaptivity.md
+      - Discover the physics:
+          - Discover the forward model: scientist.md
+          - External-agent protocol: scientist/agent_protocol.md
       - Evaluate:
           - Diagnostics: tutorials/05_diagnostics.md
           - Benchmarking: tutorials/06_benchmarking.md
@@ -245,6 +248,7 @@ nav:
       - The representation is the prior: research/thesis.md
       - Paper → code mapping: paper_mapping.md
       - Design document: DESIGN.md
+      - Scientist design: scientist/design.md
   - Reference:
       - reference/index.md
       - API:
@@ -258,6 +262,7 @@ nav:
           - nefi.metrics: api/metrics.md
           - nefi.diagnostics: api/diagnostics.md
           - nefi.bench: api/bench.md
+          - nefi.scientist: api/scientist.md
           - nefi.autotune: api/autotune.md
           - nefi.baselines: api/baselines.md
           - nefi.instances: api/instances.md

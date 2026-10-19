@@ -40,7 +40,7 @@ from .solve import (
     refine_edges,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 _logging.getLogger("nefi").addHandler(_logging.NullHandler())
 

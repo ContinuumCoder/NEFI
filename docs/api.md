@@ -10,7 +10,7 @@ code map.
 
 ## [nefi](api/core.md)
 
-- [`nefi`](api/core.md#nefi) — nefi — Neural-Field Inversion.
+- [`nefi`](api/core.md#nefi) — nefi: Neural-Field Inversion.
 - [`nefi.auto`](api/core.md#nefiauto) — Adaptive defaults — from *your* differentiable forward model to a ready-to-solve problem.
 - [`nefi.cli`](api/core.md#neficli) — ``nefi`` command-line interface.
 - [`nefi.config`](api/core.md#neficonfig) — Config helpers: dataclass <-> dict / YAML, and stable config hashing.
@@ -182,6 +182,28 @@ code map.
 - [`nefi.physics.scattering`](api/physics.md#nefiphysicsscattering) — 2-D scalar diffraction tomography: Born / Rytov linearized scattering and Lippmann–Schwinger.
 - [`nefi.physics.timestep`](api/physics.md#nefiphysicstimestep) — Generic explicit time integration with optional per-block gradient checkpointing.
 - [`nefi.physics.wave`](api/physics.md#nefiphysicswave) — Scalar acoustic wave equation: differentiable time-domain simulation and wave-family operators.
+
+## [nefi.scientist](api/scientist.md)
+
+- [`nefi.scientist`](api/scientist.md#nefiscientist) — nefi.scientist: an agent writes the forward model, nefi inverts it, the evidence decides.
+- [`nefi.scientist.bench`](api/scientist.md#nefiscientistbench) — The hidden-physics benchmark of :mod:`nefi.scientist` (design §9).
+- [`nefi.scientist.bench.baselines`](api/scientist.md#nefiscientistbenchbaselines) — Reference forward models of the benchmark and fixed-model runs without a language model.
+- [`nefi.scientist.bench.campaign`](api/scientist.md#nefiscientistbenchcampaign) — Benchmark campaigns: tasks × conditions × models × seeds, sharded, resumable, reported.
+- [`nefi.scientist.bench.commands`](api/scientist.md#nefiscientistbenchcommands) — Command implementations of the benchmark (called by ``nefi scientist-make-task``, ``nefi scientist-bench`` and ``nefi scientist-report``).
+- [`nefi.scientist.bench.evaluate`](api/scientist.md#nefiscientistbenchevaluate) — Automatic scoring of a benchmark run against the hidden truth (``nefi.scientist`` design §9).
+- [`nefi.scientist.bench.tasks`](api/scientist.md#nefiscientistbenchtasks) — Hidden-physics benchmark tasks (``nefi.scientist`` design §9).
+- [`nefi.scientist.cli`](api/scientist.md#nefiscientistcli) — Command-line steps of :mod:`nefi.scientist` (declared in :mod:`nefi.cli`).
+- [`nefi.scientist.evidence`](api/scientist.md#nefiscientistevidence) — The evidence packet: what one experiment says about a forward model.
+- [`nefi.scientist.llm`](api/scientist.md#nefiscientistllm) — Language-model backends: one small protocol, three implementations.
+- [`nefi.scientist.loop`](api/scientist.md#nefiscientistloop) — The investigation loop: a language model proposes forward models, nefi tests them.
+- [`nefi.scientist.model_spec`](api/scientist.md#nefiscientistmodel_spec) — The contract for agent-written forward models: static validation, loading, nuisance parameters.
+- [`nefi.scientist.notebook`](api/scientist.md#nefiscientistnotebook) — The lab notebook (markdown) and the transcript (JSON lines) of an investigation.
+- [`nefi.scientist.prompts`](api/scientist.md#nefiscientistprompts) — Prompts: the protocol and nefi cheat sheet (system prompt), the task brief, stage messages.
+- [`nefi.scientist.runner`](api/scientist.md#nefiscientistrunner) — ``python -m nefi.scientist.runner WORKDIR``: one experiment with one model file.
+- [`nefi.scientist.sandbox`](api/scientist.md#nefiscientistsandbox) — Run agent-written model files in a separate, limited process.
+- [`nefi.scientist.session`](api/scientist.md#nefiscientistsession) — A persisted investigation: the run directory that the API loop and external agents both drive.
+- [`nefi.scientist.task`](api/scientist.md#nefiscientisttask) — Tasks for :mod:`nefi.scientist`: a measurement, a brief, and (for benchmarks) the hidden truth.
+- [`nefi.scientist.tools`](api/scientist.md#nefiscientisttools) — The five tools of the protocol, as tool definitions and handlers over a :class:`Session`.
 
 ## [nefi.solve](api/solve.md)
 

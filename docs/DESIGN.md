@@ -438,3 +438,10 @@ load_config(path) -> dict; save_config(cfg, path); config_hash(cfg) -> str
   `requirements.txt`, so a fresh clone on a server is a two-command setup. Paper-scale configs
   (NeTMY 64², 10k steps; NeFTY 64×64×16, 100 frames, 10k steps) live in `configs/*_paper.yaml`;
   `configs/*_smoke.yaml` are the small CPU variants.
+
+## 8. nefi.scientist: an agent that writes the physics
+
+The agentic layer (forward-model discovery with a language model, hidden-physics benchmark,
+sandboxed model code) has its own contract in [scientist/design.md](scientist/design.md). It uses
+only public nefi APIs (`from_forward`, `FunctionOperator`, the prior DSL, `quick_report`,
+`Measurement` masks) and adds no new core concepts.

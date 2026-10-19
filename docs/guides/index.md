@@ -78,6 +78,27 @@ path through the same material.
 
 </div>
 
+## Discover the physics
+
+<div class="grid cards" markdown>
+
+-   :material-flask-outline: __[Discover the forward model](../scientist.md)__
+
+    ---
+
+    An agent writes the forward model as code, nefi inverts it with part of the data held out,
+    and an evidence packet says where the physics is missing — until the model explains the
+    data down to the noise.
+
+-   :material-console-line: __[External-agent protocol](../scientist/agent_protocol.md)__
+
+    ---
+
+    The same investigation as shell commands for your own coding agent: commands, output fields,
+    the acceptance rule and the integrity rules.
+
+</div>
+
 ## Evaluate
 
 <div class="grid cards" markdown>
