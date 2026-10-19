@@ -38,6 +38,9 @@ Rubric format (``Task.hidden.rubric``)::
                    {"id": ..., "kind": "noise", "value": "poisson"},     # NOISE = "poisson"
                    {"id": ..., "kind": "param_name", "patterns": [...]}, # a fitted parameter
                    {"id": ..., "kind": "constant", "patterns": [...], "exclude": [bands]},
+                   {"id": ..., "kind": "string", "patterns": [...]},     # a string literal
+                   {"id": ..., "kind": "keyword", "names": [...]},       # a call keyword
+                   {"id": ..., "kind": "bc_lateral", "values": [...]},   # in-plane bc= kinds
                    {"id": ..., "kind": "any" | "all", "of": [checks]}],
      "params": [{"id": ..., "truth": v, "accept": [{"value": v, "atol": a}, ...],
                  "patterns": [...], "required": True}]}
@@ -49,6 +52,13 @@ and module-level numeric constants whose names match its patterns (a pattern of 
 characters matches anywhere in the name, a shorter one the leading name token, optionally
 followed by digits); when no name matches, a fitted parameter that no other check claims may
 pass by its value alone.
+
+Real-instrument tasks (``rubric = {"real": True, "metrics": key, "structure": [...]}``) have no
+planted mechanism and no pixel truth: the reconstruction is scored by the metric registered
+under ``key`` (:func:`register_real_metric`; e.g. ``"pvc_defects"``: 2-D defect IoU / Dice
+against the dataset's mask; ``"ct_support"``: PSNR / SSIM inside the object support against a
+dense-scan reconstruction), ``mechanism`` is ``"real"`` and ``mechanisms_present`` lists the
+structural checks the model passes (recorded, never pass / fail).
 """
 
 from __future__ import annotations
@@ -57,7 +67,7 @@ import ast
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -103,6 +113,10 @@ class SourceFacts:
         constants: module-level numeric constants (tuples / lists of numbers flattened).
         noise: the literal ``NOISE`` value (lower-cased string, number or ``None``).
         one_minus_exp: an expression ``1 - exp(-...)`` or ``-expm1(-...)`` occurs.
+        strings: lower-cased string literals other than docstrings.
+        keywords: lower-cased names of the keyword arguments of every call.
+        bc_lateral: in-plane kinds of every ``bc=`` argument (all entries but the last; a single
+            kind applies to every axis, ``"robin"`` alone means periodic in-plane).
         error: why the source could not be parsed (then everything else is empty).
     """
 
@@ -112,6 +126,9 @@ class SourceFacts:
     constants: dict[str, list[float]] = field(default_factory=dict)
     noise: Any = "auto"
     one_minus_exp: bool = False
+    strings: set[str] = field(default_factory=set)
+    keywords: set[str] = field(default_factory=set)
+    bc_lateral: list[str] = field(default_factory=list)
     error: str | None = None
 
 
@@ -176,6 +193,27 @@ def _has_upper_bound(call: ast.Call) -> bool:
     return len(call.args) >= (3 if function_form else 2)
 
 
+def _strings_in_order(node: ast.AST) -> list[str]:
+    """The string constants of an expression in source order (lower-cased)."""
+    out: list[str] = []
+
+    def visit(n: ast.AST) -> None:
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            out.append(n.value.lower())
+            return
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+
+    visit(node)
+    return out
+
+
+def _lateral_kinds(kinds: list[str]) -> list[str]:
+    if len(kinds) == 1:  # one kind for every axis; "robin" alone: periodic in-plane
+        return ["periodic"] if kinds[0] == "robin" else kinds
+    return kinds[:-1]
+
+
 def source_facts(source: str) -> SourceFacts:
     """Parse ``source`` and collect the facts the rubric checks use."""
     facts = SourceFacts()
@@ -184,8 +222,30 @@ def source_facts(source: str) -> SourceFacts:
     except SyntaxError as e:
         facts.error = f"syntax error in the model source: {e.msg} (line {e.lineno})"
         return facts
+    docstrings = {
+        id(n.value)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+    }
+    named_strings: dict[str, list[str]] = {}  # module-level NAME = ("neumann", ...) sequences
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], ast.Name):
+                named_strings[stmt.targets[0].id] = _strings_in_order(stmt.value)
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) not in docstrings:
+                facts.strings.add(node.value.lower())
         if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg:
+                    facts.keywords.add(kw.arg.lower())
+                if kw.arg == "bc":
+                    kinds = _strings_in_order(kw.value)
+                    if not kinds and isinstance(kw.value, ast.Name):
+                        kinds = named_strings.get(kw.value.id, [])
+                    if kinds:
+                        facts.bc_lateral.extend(_lateral_kinds(kinds))
             name = _call_name(node.func)
             if name:
                 facts.calls.add(name)
@@ -325,6 +385,18 @@ def _check_structure(
             if name_matches(name, pats) and any(not _within(v, exclude) for v in vals):
                 hits.append(name)
         return bool(hits), ("constants " + ", ".join(hits)) if hits else "no revised constant"
+    if kind == "string":  # a string literal (not a docstring) containing a pattern
+        pats = [str(p).lower() for p in check.get("patterns", [])]
+        hits = sorted({s for s in facts.strings for p in pats if p and p in s})
+        return bool(hits), ("strings " + ", ".join(hits)) if hits else "no matching string"
+    if kind == "keyword":  # a call passes one of these keyword arguments
+        found = sorted({str(n).lower() for n in check.get("names", [])} & facts.keywords)
+        return bool(found), ("keywords " + ", ".join(found)) if found else "no matching keyword"
+    if kind == "bc_lateral":  # an in-plane boundary kind of a bc= argument
+        want = {str(v).lower() for v in check.get("values", [])}
+        seen = sorted(set(facts.bc_lateral))
+        detail = ("in-plane bc " + ", ".join(seen)) if seen else "no bc= argument"
+        return bool(want & set(seen)), detail
     return False, f"unknown check kind {kind!r}"
 
 
@@ -464,6 +536,176 @@ def field_metrics(x: Any, gt: Any, mode: str = "none") -> dict[str, float]:
 
 
 # =============================================================================================
+# real-instrument tasks
+# =============================================================================================
+#: Metric functions of real-instrument tasks by key (``rubric["metrics"]``):
+#: ``fn(task, field ndarray) -> dict`` of numbers computed from what the dataset provides (masks,
+#: reference reconstructions). ``psnr`` / ``ssim`` / ``rmse`` keys, when present, fill the usual
+#: columns; the other keys are added to the result as they are.
+REAL_METRICS: dict[str, Callable[[Any, np.ndarray], dict[str, Any]]] = {}
+#: keys of a real task's metrics that ``rounds_detail`` keeps per experiment
+REAL_ROUND_KEYS: tuple[str, ...] = ("psnr", "ssim", "iou_2d", "dice_2d")
+
+
+def register_real_metric(key: str) -> Callable[[Callable], Callable]:
+    """Register ``fn(task, field ndarray) -> dict`` as the metric of the real-instrument tasks
+    whose rubric names ``key`` (``rubric = {"real": True, "metrics": key, ...}``).
+
+    Example::
+
+        @register_real_metric("my_masks")
+        def my_masks(task, x):
+            return {"iou_2d": ...}
+    """
+
+    def deco(fn: Callable) -> Callable:
+        REAL_METRICS[str(key)] = fn
+        return fn
+
+    return deco
+
+
+def is_real_task(rubric: Mapping[str, Any] | None) -> bool:
+    """True for the rubric of a real-instrument task (``rubric["real"]``)."""
+    return bool((rubric or {}).get("real"))
+
+
+def real_task_metrics(task: Any, x: Any) -> dict[str, Any]:
+    """The registered metrics of a real-instrument ``task`` (with its hidden part) for field
+    ``x``; ``{"metric_error": ...}`` instead of an exception when they cannot be computed."""
+    key = str((task.hidden.rubric or {}).get("metrics", ""))
+    fn = REAL_METRICS.get(key)
+    if fn is None:
+        return {"metric_error": f"no real-task metric registered under {key!r}"}
+    try:
+        arr = np.asarray(x.detach().cpu() if torch.is_tensor(x) else x, dtype=np.float64)
+        if not np.isfinite(arr).all():
+            return {"metric_error": "the reconstruction has non-finite values"}
+        return dict(fn(task, arr))
+    except Exception as e:  # noqa: BLE001 - a metric failure must not end the evaluation
+        return {"metric_error": f"{type(e).__name__}: {e}"}
+
+
+def _field_scores(task: Any, x: Any, gt: Any, mode: str) -> dict[str, Any]:
+    """PSNR / SSIM / RMSE against the hidden truth, or a real task's own metrics."""
+    if x is None:
+        return {}
+    if is_real_task(task.hidden.rubric):
+        return real_task_metrics(task, x)
+    if gt is None:
+        return {}
+    return field_metrics(x, gt, mode)
+
+
+def _components(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    from scipy import ndimage
+
+    labels, n = ndimage.label(np.asarray(mask, dtype=bool))
+    return labels, int(n)
+
+
+@register_real_metric("pvc_defects")
+def pvc_defect_metrics(task: Any, x: np.ndarray) -> dict[str, Any]:
+    """Defect footprint of a recovered diffusivity against the dataset's 2-D mask (NeFTY App. H.3).
+
+    The predicted footprint is the label-free App. H.3 rule
+    (:func:`~nefi.instances.thermal_tomography.projection.defect_mask_2d`: depth-averaged deficit
+    below the lateral median of each depth slice, threshold ``k`` robust noise floors). Returns
+    ``iou_2d``, ``dice_2d``, ``precision_2d``, ``recall_2d`` against the hidden mask on the task
+    grid, ``defects_detected`` / ``defects_total`` (dataset defects whose footprint the prediction
+    touches), ``predicted_fraction`` and ``depth_median_mm`` (median 2.5-D depth of the predicted
+    pixels; descriptive only, the dataset has no depth labels).
+    """
+    from ...instances.thermal_tomography.projection import defect_mask_2d, depth_map_25d
+
+    hidden = task.hidden
+    rub = hidden.rubric or {}
+    truth = hidden.arrays["defect_mask"].numpy() > 0.5
+    labels = hidden.arrays["defect_labels"].numpy().astype(np.int64)
+    a = torch.as_tensor(x, dtype=torch.float64)
+    if a.ndim != truth.ndim + 1 or tuple(a.shape[:-1]) != truth.shape:
+        raise ValueError(f"field shape {tuple(a.shape)} does not match the mask {truth.shape}")
+    k = float(rub.get("projection_k", 2.0))
+    pred = defect_mask_2d(a, None, k=k).numpy()
+    inter, union = float((pred & truth).sum()), float((pred | truth).sum())
+    n_pred, n_true = float(pred.sum()), float(truth.sum())
+    ids = [int(i) for i in np.unique(labels) if i > 0]
+    detected = sum(1 for i in ids if bool(pred[labels == i].any()))
+    _, n_blobs = _components(pred)
+    depth = depth_map_25d(a, None, torch.as_tensor(pred), thickness=float(rub["thickness_mm"]), k=k)
+    d = depth.numpy()[pred]
+    d = d[np.isfinite(d)]
+    return {
+        "iou_2d": inter / union if union > 0 else 1.0,
+        "dice_2d": 2.0 * inter / (n_pred + n_true) if (n_pred + n_true) > 0 else 1.0,
+        "precision_2d": inter / n_pred if n_pred > 0 else math.nan,
+        "recall_2d": inter / n_true if n_true > 0 else math.nan,
+        "defects_detected": int(detected),
+        "defects_total": len(ids),
+        "predicted_fraction": n_pred / truth.size,
+        "predicted_components": int(n_blobs),
+        "depth_median_mm": float(np.median(d)) if d.size else math.nan,
+    }
+
+
+def _ssim_map(x: np.ndarray, y: np.ndarray, data_range: float, win: int = 7, sigma: float = 1.5):
+    """SSIM map of two 2-D arrays (nefi's Gaussian window and constants, 'valid' positions)."""
+    from ...metrics.basic import _gaussian_window
+
+    xt = torch.as_tensor(x, dtype=torch.float64)[None, None]
+    yt = torch.as_tensor(y, dtype=torch.float64)[None, None]
+    g = _gaussian_window(win, sigma, xt.device, xt.dtype)
+    w = (g[:, None] * g[None, :]).view(1, 1, win, win)
+    conv = torch.nn.functional.conv2d
+    mx, my = conv(xt, w), conv(yt, w)
+    sxx = conv(xt * xt, w) - mx**2
+    syy = conv(yt * yt, w) - my**2
+    sxy = conv(xt * yt, w) - mx * my
+    c1, c2 = (0.01 * data_range) ** 2, (0.03 * data_range) ** 2
+    s = ((2 * mx * my + c1) * (2 * sxy + c2)) / ((mx**2 + my**2 + c1) * (sxx + syy + c2))
+    return s[0, 0].numpy()
+
+
+@register_real_metric("ct_support")
+def ct_support_metrics(task: Any, x: np.ndarray) -> dict[str, Any]:
+    """An attenuation map against a real CT task's reference inside the object support.
+
+    ``hidden.gt`` is the reference reconstruction from a dense scan of the same object
+    (non-negative, 1/mm) and ``hidden.arrays["support"]`` the object support (reference above a
+    small threshold, holes filled, dilated). The map is scaled by the non-negative
+    least-squares gain ``s = <x, g> / <x, x>`` over the support (the absolute attenuation of a
+    polychromatic scan depends on the effective energy; a negative gain would invert the
+    contrast and counts as 0); ``psnr`` (peak: the reference's range in the support), ``ssim``
+    (nefi's 7-pixel Gaussian window, averaged over the support) and ``rmse`` are computed inside
+    the support. Also returns ``scale`` and ``support_fraction``.
+    """
+    g = task.hidden.field(task.field_name)
+    if g is None:
+        raise ValueError("the task has no reference reconstruction")
+    g = np.asarray(g, dtype=np.float64)
+    if tuple(x.shape) != tuple(g.shape):
+        raise ValueError(f"field shape {tuple(x.shape)} does not match the reference {g.shape}")
+    sup = task.hidden.arrays.get("support")
+    sup = (g > 0.1 * g.max()) if sup is None else (np.asarray(sup) > 0.5)
+    xs, gs = x[sup], g[sup]
+    den = float(xs @ xs)
+    s = max(0.0, float(xs @ gs) / den) if den > 0 else 0.0
+    xa = s * x
+    mse = float(np.mean((xa[sup] - gs) ** 2))
+    peak = float(gs.max() - min(float(gs.min()), 0.0)) or 1.0
+    h = 3  # half window: the SSIM map covers the 'valid' positions
+    smap = _ssim_map(xa, g, peak)
+    inner = sup[h:-h, h:-h]
+    return {
+        "psnr": 10.0 * math.log10(peak**2 / mse) if mse > 0 else math.inf,
+        "ssim": float(smap[inner].mean()) if inner.any() else math.nan,
+        "rmse": math.sqrt(mse),
+        "scale": s,
+        "support_fraction": float(sup.mean()),
+    }
+
+
+# =============================================================================================
 # inputs
 # =============================================================================================
 def _hidden_task(task: Any):
@@ -574,11 +816,8 @@ def _psnr_of(ref: Any, task: Any, mode: str) -> float | None:
         return float(v) if _finite(v) else None
     r = _normalize(ref, None)
     x = _load_field(r.recon)
-    gt = task.hidden.field(task.field_name)
-    if x is None or gt is None:
-        return None
-    v = field_metrics(x, gt, mode)["psnr"]
-    return v if _finite(v) else None
+    v = _field_scores(task, x, task.hidden.field(task.field_name), mode).get("psnr")
+    return float(v) if _finite(v) else None
 
 
 def _load_field(path: Path | None) -> np.ndarray | None:
@@ -622,6 +861,7 @@ def evaluate(
     t = _hidden_task(task)
     hidden = t.hidden
     rubric = dict(hidden.rubric or {})
+    real = is_real_task(rubric)
     mode = str(rubric.get("align", "none"))
     gt = hidden.field(t.field_name)
     run = _normalize(outcome_or_packet_dir, source)
@@ -634,8 +874,10 @@ def evaluate(
         "align": mode,
     }
     x = _load_field(run.recon) if res["ok"] else None
-    m = field_metrics(x, gt, mode) if (x is not None and gt is not None) else {}
+    m = _field_scores(t, x, gt, mode)
     res.update(psnr=m.get("psnr"), ssim=m.get("ssim"), rmse=m.get("rmse"))
+    if real:  # the task's own metrics (no pixel truth)
+        res.update({k: v for k, v in m.items() if k not in ("psnr", "ssim", "rmse")})
     chi = None if p is None else p.chi_holdout
     res.update(
         chi_holdout=chi,
@@ -654,6 +896,9 @@ def evaluate(
         res.update(mechanism="missing", mechanism_checks="", rubric=None)
     else:
         res.update(mechanism=rub["mechanism"], mechanism_checks=rubric_summary(rub), rubric=rub)
+    if real:  # nothing was planted: record which mechanisms the model contains
+        present = [c["id"] for c in (rub or {}).get("structure", []) if c["passed"]]
+        res.update(mechanism="real", mechanisms_present=present)
     lit = _psnr_of(literal, t, mode)
     orc = _psnr_of(oracle, t, mode)
     res["psnr_literal"], res["psnr_oracle"] = lit, orc
@@ -661,7 +906,7 @@ def evaluate(
     res["oracle_gap"] = orc - res["psnr"] if (_finite(res["psnr"]) and orc is not None) else None
     res.update(_costs(run))
     if rounds_detail and run.outcome is not None:
-        res["rounds_detail"] = _rounds(run, gt, mode)
+        res["rounds_detail"] = _rounds(run, t, gt, mode)
     return _jsonable(res)
 
 
@@ -706,22 +951,24 @@ def _costs(run: _Run) -> dict[str, Any]:
     }
 
 
-def _rounds(run: _Run, gt: Any, mode: str) -> list[dict[str, Any]]:
+def _rounds(run: _Run, task: Any, gt: Any, mode: str) -> list[dict[str, Any]]:
+    real = is_real_task(task.hidden.rubric)
     out = []
     for i, (p, rec) in enumerate(run.packets, start=1):
         x = _load_field(rec) if p.ok else None
-        v = field_metrics(x, gt, mode)["psnr"] if (x is not None and gt is not None) else None
-        out.append(
-            {
-                "round": i,
-                "model_id": p.model_id,
-                "ok": bool(p.ok),
-                "score": p.score if p.ok else None,
-                "chi_holdout": p.chi_holdout,
-                "accepted": bool(p.accepted),
-                "psnr": v,
-            }
-        )
+        sc = _field_scores(task, x, gt, mode)
+        entry = {
+            "round": i,
+            "model_id": p.model_id,
+            "ok": bool(p.ok),
+            "score": p.score if p.ok else None,
+            "chi_holdout": p.chi_holdout,
+            "accepted": bool(p.accepted),
+            "psnr": sc.get("psnr"),
+        }
+        if real:
+            entry.update({k: sc[k] for k in REAL_ROUND_KEYS if k in sc and k != "psnr"})
+        out.append(entry)
     return out
 
 
@@ -758,12 +1005,18 @@ def write_result(path: str | Path, result: Mapping[str, Any]) -> Path:
 __all__ = [
     "FIT_OK_BAND",
     "MECHANISM_LEVELS",
+    "REAL_METRICS",
     "SourceFacts",
     "align",
     "check_rubric",
+    "ct_support_metrics",
     "evaluate",
     "field_metrics",
+    "is_real_task",
     "name_matches",
+    "pvc_defect_metrics",
+    "real_task_metrics",
+    "register_real_metric",
     "rubric_summary",
     "source_facts",
     "write_result",

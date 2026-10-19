@@ -3,7 +3,8 @@
 Modules cover the elliptic family ( variable-coefficient
 Poisson with implicit-function-theorem adjoint, EIT, Darcy, magnetostatics; wave/optics family:
 acoustic wave with absorbing boundaries, Born diffraction tomography, angular-spectrum optics,
-reaction–diffusion). Import the submodules directly, e.g. ``from nefi.physics import elliptic``.
+reaction–diffusion; X-ray tomography: the fan-beam transform of a flat-detector scanner). Import
+the submodules directly, e.g. ``from nefi.physics import elliptic``.
 """
 
 __all__: list[str] = []
@@ -79,3 +80,9 @@ __all__ += [
     "solve_elliptic",
     "upward_continuation",
 ]
+
+# --- X-ray tomography (nefi.physics.fanbeam); importing registers the operator "fanbeam".
+from . import fanbeam  # noqa: E402
+from .fanbeam import FanBeamOperator  # noqa: E402
+
+__all__ += ["FanBeamOperator", "fanbeam"]

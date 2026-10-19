@@ -176,6 +176,7 @@ code map.
 
 - [`nefi.physics`](api/physics.md#nefiphysics) — Physics zoo: reusable differentiable forward models for many physical systems.
 - [`nefi.physics.elliptic`](api/physics.md#nefiphysicselliptic) — Variable-coefficient elliptic PDEs ``−∇·(σ∇u) + κu = f`` with an implicit-function adjoint.
+- [`nefi.physics.fanbeam`](api/physics.md#nefiphysicsfanbeam) — Differentiable 2-D fan-beam X-ray transform for a flat detector (ray-driven, ``grid_sample``).
 - [`nefi.physics.magnetostatics`](api/physics.md#nefiphysicsmagnetostatics) — Magnetostatics of planar sources imaged on a parallel plane (NV / SQUID / Hall microscopy).
 - [`nefi.physics.optics`](api/physics.md#nefiphysicsoptics) — Scalar coherent optics: angular-spectrum propagation, thin phase objects, inline holography.
 - [`nefi.physics.reaction_diffusion`](api/physics.md#nefiphysicsreaction_diffusion) — Gray–Scott reaction–diffusion with spatially varying reaction parameters.

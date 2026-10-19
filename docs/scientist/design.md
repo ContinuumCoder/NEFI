@@ -459,6 +459,38 @@ Conditions: `literal` (brief-only forward, no agent), `oracle` (true forward), `
 `bench/campaign.py` runs the grid with `--shard i/n`, writes `results.csv` and the markdown tables
 of the report.
 
+### 9a. Real instrument data
+
+A real-instrument task is built from a recording read from `$NEFI_DATA` (never downloaded;
+`tasks.data_root`, `tasks.data_available`). Its data are prepared only as every user would
+(window, binning, frame subset), its brief describes the experiment, and nothing is planted.
+The hidden part holds what the dataset provides and no truth parameters: `mechanism = "real
+instrument; not planted"`, `rubric = {"real": True, "metrics": key, "structure": [...]}` (the
+structural checks only record mechanisms; kinds `call`, `param_name`, `constant`, `string`,
+`keyword`, `bc_lateral`, `any`), the literal model and, as `oracle_source` (also
+`hidden.extra["expert_source"]`), an expert reference model. Real tasks are registered but kept
+out of `TASK_NAMES` (`REAL_TASK_NAMES`), so the default grid and the tests do not need data.
+
+| task | public name | data | unknown | scored by |
+|---|---|---|---|---|
+| `real_pvc_thermography` | `flash_thermography_plate` | PVC-Infrared sequence Z_005: 12 raw-count frames (0–36 s after the flash), 32 × 32 data pixels of an 86 mm window | unitless diffusivity, 32 × 32 × 16 | `pvc_defects`: 2-D defect IoU / Dice / holes found against the dataset mask (App. H.3 projection) |
+| `real_walnut_ct` | `microct_walnut` | FIPS walnut (Hämäläinen et al. 2015, arXiv:1502.04064): raw detector readings of 120 fan-beam projections, 2296 pixels averaged into 164 bins | μ (1/mm), 164 × 164 | `ct_support`: PSNR / SSIM / RMSE inside the object support after a non-negative gain, against the dataset's FBP1200 (1200 projections) scaled to 1/mm |
+| `real_lotus_ct` | `microct_lotus` | FIPS lotus root (Bubba et al. 2016, arXiv:1609.07299): every third of 360 log-transformed projections, 2240 pixels averaged into 140 bins | μ (1/mm), 128 × 128 | `ct_support` against a TV reconstruction from all 360 projections (`tasks.lotus_reference`) |
+
+The CT briefs hand over `nefi.physics.fanbeam.FanBeamOperator` (ray-driven fan-beam
+projector for a flat detector, differentiable in μ and in a detector shift, an angle offset and
+a detector tilt; `at_resolution` keeps the detector) with the nominal geometry, and state
+neither the transmission law, the open-beam or air level, a dark level, beam hardening nor the
+centre of rotation. Their expert models are `baselines.expert_source(task)` (the same text as
+`oracle_source`).
+
+`evaluate` dispatches a real task to the metric registered under its key
+(`evaluate.register_real_metric`; `REAL_METRICS`), skips PSNR against a truth unless that metric
+returns one, sets `mechanism = "real"` and lists `mechanisms_present`. `campaign.report` puts
+real tasks in their own table (`oracle` shown as `expert`), and `results.csv` gains the
+columns `mechanisms_present`, `iou_2d`, `dice_2d`, `precision_2d`, `recall_2d`,
+`defects_detected`, `defects_total`.
+
 ## 10. CLI
 
 Flat commands, declared once in `nefi/cli.py` for both front-ends (argparse and typer), with

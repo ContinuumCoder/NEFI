@@ -5,6 +5,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Real instrument data in the hidden-physics benchmark**: tasks built from recordings read from
+  `$NEFI_DATA` (never downloaded), kept out of the default grid (`REAL_TASK_NAMES`), scored by
+  the labels their dataset provides (`evaluate.register_real_metric`), with the mechanisms a
+  model contains recorded rather than judged and a report table of their own.
+  `real_pvc_thermography` (public name `flash_thermography_plate`): a PVC-Infrared recording of
+  a flash-heated PVC plate in raw camera counts, the diffusivity on 32 × 32 × 16 in the
+  thermal instance's unitless form, scored by the 2-D defect IoU / Dice of the NeFTY App. H.3
+  projection; `real_walnut_ct` (`microct_walnut`) and `real_lotus_ct` (`microct_lotus`):
+  fan-beam micro-CT of the FIPS walnut (raw detector readings) and lotus root (log-transformed
+  projections), the attenuation on 164 × 164 / 128 × 128, scored by PSNR / SSIM inside the
+  object support against a dense-scan reconstruction (`ct_support`); the expert models are
+  `baselines.expert_source(task)`.
+- **`nefi.physics.fanbeam`**: `FanBeamOperator` (registered as `fanbeam`), a differentiable 2-D
+  fan-beam X-ray transform for a flat detector (ray-driven `grid_sample`, all views in one
+  batched call, autograd adjoint, `at_resolution` keeps the detector), differentiable in a
+  detector shift, an angle offset and a detector tilt (call keywords or trainable parameters),
+  with a fan-beam filtered back-projection (`fbp`); it matches the FIPS walnut's own system
+  matrix to a correlation of 0.99996.
+
 ## [0.2.1] - 2026-10-19
 
 ### Fixed

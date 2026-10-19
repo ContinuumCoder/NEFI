@@ -349,7 +349,9 @@ Robin back face, lateral Neumann boundaries on crops) and brackets the diffusivi
 value. No dataset is bundled — the PVC-Infrared / PVC-Depth benchmarks (Wei et al. 2023) must be
 downloaded separately and pointed to by path. The Robin coefficient and the flash amplitude are
 calibrated per setup (App. H.2); `noise_std="auto"` estimates the camera noise for discrepancy
-stopping.
+stopping. The hidden-physics benchmark of `nefi.scientist` builds a real task from PVC-Infrared
+sequence Z_005 read from `$NEFI_DATA` (`real_pvc_thermography`, see
+[Real instrument data](../scientist.md#real-instrument-data)).
 
 ## Failure modes and limitations
 

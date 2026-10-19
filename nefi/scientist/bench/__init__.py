@@ -20,7 +20,7 @@ Example::
 
 from __future__ import annotations
 
-from .baselines import literal_source, oracle_source, run_fixed_model
+from .baselines import expert_source, literal_source, oracle_source, run_fixed_model
 from .campaign import CONDITIONS, collect, prepare, report, run_campaign
 from .evaluate import check_rubric, evaluate
 from .tasks import PUBLIC_NAMES, TASK_NAMES, TaskBundle, generate, make_task, register_task
@@ -33,6 +33,7 @@ __all__ = [
     "check_rubric",
     "collect",
     "evaluate",
+    "expert_source",
     "generate",
     "literal_source",
     "make_task",

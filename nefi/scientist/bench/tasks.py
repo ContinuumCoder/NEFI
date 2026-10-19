@@ -35,15 +35,22 @@ Example::
 Sizes: ``"default"`` keeps one inversion at the default budget to about 1–3 minutes on a single
 GPU (camera tasks 64², NV 24² × 16 frequencies, thermal 32² × 6 frames, CT 48² × 16 views,
 holography 64² × 2 distances); ``"tiny"`` (≤ 16², a few frames / views) is for tests.
+
+Real-instrument tasks (:data:`REAL_TASK_NAMES`; sections 9 and 10 below) are recordings read from
+``$NEFI_DATA`` with nothing planted: flash thermography of a PVC plate and X-ray micro-CT of a
+walnut and of a lotus root (raw detector readings / exported projections and the fan-beam
+projector :class:`nefi.physics.fanbeam.FanBeamOperator`).
 """
 
 from __future__ import annotations
 
 import math
+import os
 import string
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -65,6 +72,7 @@ from ...instances.sparse_view_ct.radon import RadonOperator
 from ...instances.sparse_view_ct.scenes import CTScenes
 from ...operators.conv import FFTConvolution
 from ...operators.pde import ExplicitHeatSimulator
+from ...physics.fanbeam import FanBeamOperator, fbp
 from ...physics.optics import HolographyOperator
 from ...utils.tensor import resample
 
@@ -90,8 +98,50 @@ PUBLIC_NAMES: dict[str, str] = {
     "ct_transmission": "few_view_ct",
     "holography_distance": "inline_holography",
     "deconv_wrong_width": "resolution_target",
+    "real_walnut_ct": "microct_walnut",
+    "real_lotus_ct": "microct_lotus",
+    "real_pvc_thermography": "flash_thermography_plate",
 }
+#: Tasks built from real instrument recordings (local files under ``$NEFI_DATA``, never
+#: downloaded). They are registered like the others but are not part of :data:`TASK_NAMES`, so
+#: the default grid and the tests run without them. Their hidden part holds what the dataset
+#: provides (masks, reference reconstructions) and no planted mechanism.
+REAL_TASK_NAMES: tuple[str, ...] = ("real_walnut_ct", "real_lotus_ct", "real_pvc_thermography")
+#: Environment variable naming the root directory of the real instrument data.
+DATA_ENV = "NEFI_DATA"
 FWHM_PER_SIGMA = 2.0 * math.sqrt(2.0 * math.log(2.0))
+
+
+def data_root(*parts: str) -> Path:
+    """A path under the real-data root ``$NEFI_DATA``; real-data tasks read local files only.
+
+    Raises:
+        ConfigError: when ``NEFI_DATA`` is unset or the path does not exist.
+
+    Example::
+
+        data_root("pvc", "irtpvc", "Z_004.mat")      # $NEFI_DATA/pvc/irtpvc/Z_004.mat
+    """
+    root = os.environ.get(DATA_ENV, "").strip()
+    if not root:
+        raise ConfigError(
+            f"real-data tasks read local files under ${DATA_ENV}; set it to the directory that "
+            "holds the datasets (docs/scientist.md, 'Real instrument data')"
+        )
+    p = Path(root).expanduser().joinpath(*parts)
+    if not p.exists():
+        raise ConfigError(f"{p} does not exist (real-data root ${DATA_ENV} = {root})")
+    return p
+
+
+def data_available(*parts: str) -> bool:
+    """True when ``$NEFI_DATA/<parts>`` exists (for skipping real-data runs and tests)."""
+    try:
+        data_root(*parts)
+    except ConfigError:
+        return False
+    return True
+
 
 # ---- name patterns and call names used by the rubrics (see ``evaluate.py``) --------------------
 CONV_CALLS = (
@@ -265,7 +315,7 @@ class TaskBundle:
     noise_std: float | None
     known: dict[str, Any]
     holdout: dict[str, Any]
-    gt: torch.Tensor
+    gt: torch.Tensor | None  # None for a real-instrument task without a field truth
     mechanism: str
     truth_params: dict[str, float]
     rubric: dict[str, Any]
@@ -275,6 +325,8 @@ class TaskBundle:
     budget: str = "default"
     arrays: dict[str, torch.Tensor] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    #: further YAML-safe entries of ``hidden.extra`` (e.g. a real task's ``expert_source``)
+    hidden_extra: dict[str, Any] = field(default_factory=dict)
 
     @property
     def public_name(self) -> str:
@@ -305,6 +357,7 @@ class TaskBundle:
                 "benchmark_task": self.name,
                 "literal_source": self.literal_source,
                 "generator": dict(self.meta),
+                **self.hidden_extra,
             },
         )
         return Task(
@@ -1910,13 +1963,1476 @@ def deconv_wrong_width(seed: int, size: str) -> TaskBundle:
     )
 
 
+# =============================================================================================
+# 9. real_pvc_thermography (real instrument data)
+# =============================================================================================
+#: Flash thermography of a PVC plate recorded by a real camera: one sequence of the
+#: PVC-Infrared dataset (Wei, Osman, Valeske and Maldague, Applied Sciences 13(5):2901, 2023,
+#: CC BY 4.0), read from ``$NEFI_DATA/pvc/irtpvc``: ``<sequence>.mat`` (``imageArray``, uint16
+#: raw counts, rows x columns x frames; ``Fs``, the frame rate) and ``<sequence>_mask.png`` (the
+#: 2-D defect mask). ``crop`` (first row, first column, side, in camera pixels) and ``bin`` select
+#: the window of data pixels, ``frames_s`` the frame times after the first post-flash frame
+#: (whole seconds: the solver steps 1 s). The window, the depth cells and the frames keep one
+#: inversion at the default budget to a few minutes on one GPU. ``expert_*`` are the expert
+#: model's constants, calibrated on the defect-free region of the default sequence with this
+#: discretization (``INTEGRATION_NOTES.md``); ``alpha_bounds`` is the diffusivity bracket of both
+#: reference models as multiples of the stated bulk value. ``tiny`` overrides for tests.
+REAL_PVC: dict[str, Any] = {
+    "sequence": "Z_005",
+    "path": ("pvc", "irtpvc"),
+    "crop": (36, 88, 160),
+    "bin": 5,
+    "frames_s": (0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36),
+    "nz": 16,
+    "substeps": 4,
+    "inner_iters": 6,
+    "solver": "chebyshev",
+    "plate_mm": 100.0,
+    "plate_px": 186,  # camera pixels across the plate (top edge to the holder)
+    "thickness_mm": 5.0,
+    "alpha_pvc": 1.2e-7,  # m^2/s, the handbook value the brief states
+    "alpha_bounds": (0.02, 3.0),
+    "literal_width_mm": 0.05,  # the literal model's surface flash: a layer much thinner than a cell
+    "expert_width_mm": 0.21,  # depth width of the heated layer at the first post-flash frame
+    "expert_robin_mm_s": 0.005,  # back-face h / (rho c) in mm/s (about 7 W/m^2K for PVC)
+    "tiny": {
+        "bin": 20,
+        "frames_s": (0, 1, 2, 4),
+        "nz": 4,
+        "substeps": 1,
+        "inner_iters": 6,
+        "solver": "jacobi",
+    },
+}
+# name patterns of the mechanisms the rubric records for the real thermography task
+_PVC_OFFSET = (
+    "offset",
+    "ambient",
+    "amb",
+    "baseline",
+    "background",
+    "pedestal",
+    "dark",
+    "bias",
+    "cold",
+    "floor",
+    "bg",
+    "dc",
+    "b",
+    "c",
+)
+_PVC_GAIN = (
+    "gain",
+    "amp",
+    "scale",
+    "responsivity",
+    "calib",
+    "emiss",
+    "energy",
+    "fluence",
+    "counts",
+    "eps",
+    "q0",
+    "a0",
+    "g",
+    "k",
+)
+_PVC_LOSS = (
+    "robin",
+    "conv",
+    "biot",
+    "htc",
+    "loss",
+    "cool",
+    "newton",
+    "decay",
+    "leak",
+    "sink",
+    "tau",
+    "h",
+    "hb",
+)
+_PVC_FLASH_SHAPE = (
+    "tilt",
+    "grad",
+    "slope",
+    "nonunif",
+    "illum",
+    "vignet",
+    "quad",
+    "curv",
+    "flash_x",
+    "flash_y",
+    "lateral",
+    "gx",
+    "gy",
+    "fx",
+    "fy",
+)
+_PVC_FLASH_TIME = (
+    "delay",
+    "duration",
+    "pulse",
+    "tshift",
+    "time_shift",
+    "onset",
+    "lag",
+    "width_z",
+    "zwidth",
+    "w_z",
+    "absorb",
+    "t0",
+    "wz",
+)
+
+_PVC_COMMON = """from nefi.instances.thermal_tomography.realdata import PhysicalScales
+
+SCALES = PhysicalScales(
+    alpha_phys=$alpha, L0=$L0, thickness=$L0, t_total=$t_total, lateral_size=($side, $side)
+)
+OBS_FRAMES = $frames
+"""
+
+_PVC_LITERAL = (
+    _PVC_COMMON
+    + """
+HEAT = nefi.operators.pde.HeatOperator(
+    nefi.Domain(($n, $n, $nz), ((0.0, $ext), (0.0, $ext), (0.0, 1.0))),
+    dt=SCALES.unitless_time(1.0),
+    n_steps=$n_steps,
+    obs_frames=OBS_FRAMES,
+    initial=nefi.operators.pde.UniformFlash(1.0, $width),
+    substeps=$substeps,
+    solver="$solver",
+    inner_iters=$sweeps,
+)
+
+PARAMS = {}
+PRIOR = "$prior"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def forward(x, p):
+    return HEAT({"alpha": x})
+"""
+)
+
+_PVC_HEAT_APP_H = (
+    _PVC_COMMON
+    + """
+FLASH_WIDTH = $width  # depth width of the heated layer at frame 0 (unitless, calibrated)
+ROBIN_H = $robin_h  # back-face coefficient (unitless, calibrated)
+HEAT = nefi.operators.pde.HeatOperator(
+    nefi.Domain(($n, $n, $nz), ((0.0, $ext), (0.0, $ext), (0.0, 1.0))),
+    dt=SCALES.unitless_time(1.0),
+    n_steps=$n_steps,
+    obs_frames=OBS_FRAMES,
+    initial=nefi.operators.pde.UniformFlash(1.0, FLASH_WIDTH),
+    bc=("$lateral", "$lateral", "$back"),
+    robin_h=ROBIN_H,
+    substeps=$substeps,
+    solver="$solver",
+    inner_iters=$sweeps,
+)
+"""
+)
+
+# NeFTY App. H as published: gain and offset on the solver with a uniform flash
+_PVC_APP_H = (
+    _PVC_HEAT_APP_H
+    + """
+PARAMS = {
+    "gain": {"init": $gain, "min": $gain_lo, "max": $gain_hi, "log": True},
+    "offset": {"init": $offset, "min": $offset_lo, "max": $offset_hi},
+}
+PRIOR = "$prior"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def forward(x, p):
+    return p["offset"] + p["gain"] * HEAT({"alpha": x})
+"""
+)
+
+# the expert: App. H with the smooth fields of the instrument (flash profile, offset surface)
+_PVC_EXPERT = (
+    _PVC_HEAT_APP_H
+    + """
+U = (torch.arange($n, dtype=torch.float32) + 0.5) / $n * 2.0 - 1.0  # in-plane, [-1, 1]
+
+PARAMS = {
+    "gain": {"init": $gain, "min": $gain_lo, "max": $gain_hi, "log": True},
+    "flash_tilt_x": {"init": $f_x, "min": -0.5, "max": 0.5},
+    "flash_tilt_y": {"init": $f_y, "min": -0.5, "max": 0.5},
+    "flash_quad_xx": {"init": $f_xx, "min": -0.3, "max": 0.3},
+    "flash_quad_yy": {"init": $f_yy, "min": -0.3, "max": 0.3},
+    "flash_quad_xy": {"init": $f_xy, "min": -0.3, "max": 0.3},
+    "offset": {"init": $offset, "min": $offset_lo, "max": $offset_hi},
+    "offset_x": {"init": $o_x, "min": -200.0, "max": 200.0},
+    "offset_y": {"init": $o_y, "min": -200.0, "max": 200.0},
+    "offset_xx": {"init": $o_xx, "min": -200.0, "max": 200.0},
+    "offset_yy": {"init": $o_yy, "min": -200.0, "max": 200.0},
+    "offset_xy": {"init": $o_xy, "min": -200.0, "max": 200.0},
+}
+PRIOR = "$prior"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def surface(p, name, ux, uy):
+    \"\"\"Linear and quadratic terms of a smooth in-plane surface.\"\"\"
+    return (
+        p[name + "_x"] * ux
+        + p[name + "_y"] * uy
+        + p[name + "_xx"] * ux**2
+        + p[name + "_yy"] * uy**2
+        + p[name + "_xy"] * ux * uy
+    )
+
+
+def forward(x, p):
+    u = U.to(x.device, x.dtype)
+    ux, uy = u[:, None], u[None, :]
+    flash = 1.0 + p["flash_tilt_x"] * ux + p["flash_tilt_y"] * uy
+    flash = flash + p["flash_quad_xx"] * ux**2 + p["flash_quad_yy"] * uy**2
+    flash = flash + p["flash_quad_xy"] * ux * uy
+    offset = p["offset"] + surface(p, "offset", ux, uy)
+    return offset + p["gain"] * flash * HEAT({"alpha": x})
+"""
+)
+
+
+def _read_mask_png(path: Path) -> np.ndarray:
+    try:
+        from PIL import Image
+    except ImportError as e:  # pragma: no cover - Pillow comes with matplotlib
+        raise ConfigError("reading the defect masks needs Pillow (pip install pillow)") from e
+    with Image.open(path) as im:
+        a = np.asarray(im)
+    if a.ndim == 3:
+        a = a[..., 0]
+    return a > (0.5 * float(a.max()) if a.size else 0.0)
+
+
+def load_pvc_sequence(
+    sequence: str | None = None, root: str | Path | None = None
+) -> tuple[torch.Tensor, float, np.ndarray]:
+    """One PVC-Infrared sequence: frames, frame rate and defect mask.
+
+    Args:
+        sequence: file stem, e.g. ``"Z_005"`` (default ``REAL_PVC["sequence"]``).
+        root: directory with ``<sequence>.mat`` and ``<sequence>_mask.png`` (default
+            ``$NEFI_DATA/pvc/irtpvc``).
+
+    Returns:
+        ``(frames, fs, mask)``: raw camera counts ``(n_frames, rows, cols)`` (float32, read with
+        :func:`~nefi.instances.thermal_tomography.realdata.load_frames`; the file stores the
+        frames along its last axis), the frame rate in Hz and the defect mask ``(rows, cols)``.
+    """
+    from scipy.io import loadmat
+
+    from ...instances.thermal_tomography.realdata import load_frames
+
+    seq = str(sequence or REAL_PVC["sequence"])
+    base = Path(root) if root is not None else data_root(*REAL_PVC["path"])
+    mat, png = base / f"{seq}.mat", base / f"{seq}_mask.png"
+    for p in (mat, png):
+        if not p.is_file():
+            raise ConfigError(f"{p} not found (PVC-Infrared sequence {seq!r})")
+    frames = load_frames(mat, key="imageArray").permute(2, 0, 1).contiguous()
+    fs = float(np.squeeze(loadmat(mat, variable_names=["Fs"])["Fs"]))
+    return frames, fs, _read_mask_png(png)
+
+
+def _surface_cell(width: float, dz: float) -> float:
+    """Front-cell average of ``exp(-z^2 / (2 width^2))`` over ``[0, dz]`` (the solver's flash)."""
+    return width * math.sqrt(math.pi / 2.0) * math.erf(dz / (math.sqrt(2.0) * width)) / dz
+
+
+def pvc_task_from_frames(
+    frames: Any,
+    fs: float,
+    mask: Any,
+    seed: int = 0,
+    size: str = "default",
+    *,
+    sequence: str = "Z_005",
+    overrides: dict[str, Any] | None = None,
+) -> TaskBundle:
+    """The real thermography task built from recorded frames (no planted mechanism).
+
+    Keeps the raw camera counts (nothing subtracted or rescaled): crops the window
+    ``REAL_PVC["crop"]``, averages ``bin x bin`` camera pixels into a data pixel, finds the flash
+    (the largest rise of the window mean between two frames) and keeps the frames
+    ``frames_s`` seconds after the first post-flash frame. The hidden part holds the dataset's
+    defect mask on the data grid (``defect_mask``: covered by more than half; ``defect_fraction``;
+    ``defect_labels``: the dataset defect that covers each data pixel most), a rubric that only
+    records which mechanisms a model contains, the literal model (the brief taken literally), the
+    expert model as ``oracle_source`` (NeFTY App. H via
+    :func:`~nefi.instances.thermal_tomography.realdata.pvc_overrides` with quadratic flash-profile
+    and offset surfaces, the best validated reference) and the plain App. H model as
+    ``hidden.extra["app_h_source"]``.
+
+    Args:
+        frames: ``(n_frames, rows, cols)`` raw counts at ``fs`` frames per second, with a few
+            frames before the flash.
+        fs: frame rate (Hz).
+        mask: ``(rows, cols)`` defect mask of the same camera grid.
+        seed: seed of the hold-out pattern (the data do not depend on it).
+        size: ``"default"`` or ``"tiny"`` (``REAL_PVC["tiny"]``).
+        sequence: name of the recording (metadata).
+        overrides: replaces entries of :data:`REAL_PVC` (e.g. ``crop`` / ``bin`` for another
+            sequence or a small test recording).
+    """
+    from scipy import ndimage
+
+    from ...instances.thermal_tomography.realdata import PhysicalScales, pvc_overrides
+
+    c = {**REAL_PVC, **(REAL_PVC["tiny"] if size == "tiny" else {}), **dict(overrides or {})}
+    r0, c0, side = (int(v) for v in c["crop"])
+    b = int(c["bin"])
+    n = side // b
+    w = n * b
+    f = frames if torch.is_tensor(frames) else torch.as_tensor(np.asarray(frames))
+    if f.ndim != 3 or f.shape[1] < r0 + w or f.shape[2] < c0 + w or n < 2:
+        raise ConfigError(
+            f"frames of shape {tuple(f.shape)} do not hold the {w}-pixel window at ({r0}, {c0})"
+        )
+    win = f[:, r0 : r0 + w, c0 : c0 + w].to(torch.float64)
+    level = win.mean(dim=(1, 2))
+    flash = int(torch.argmax(level[1:] - level[:-1])) + 1  # first frame after the flash
+    times = [float(t) for t in c["frames_s"]]
+    if (
+        len(times) < 2
+        or times[0] != 0.0
+        or any(t != int(t) for t in times)
+        or any(b_ <= a_ for a_, b_ in zip(times, times[1:]))
+    ):
+        raise ConfigError(f"frames_s must be increasing whole seconds from 0, got {times}")
+    idx = [flash + int(round(t * float(fs))) for t in times]
+    if idx[-1] >= f.shape[0]:
+        raise ConfigError(
+            f"the recording has {f.shape[0]} frames; the last frame needs index {idx[-1]} "
+            f"(flash at frame {flash}, {fs:g} frames per second)"
+        )
+    y = win[idx].reshape(len(idx), n, b, n, b).mean(dim=(2, 4))  # raw counts (frames, n, n)
+    # the expert's starting values, read off the recording as an instrument owner would: the
+    # pre-flash (cold) image and the first frame's rise, each as a quadratic surface
+    cold = win[: max(flash - 1, 1)].mean(dim=0).reshape(n, b, n, b).mean(dim=(1, 3)).numpy()
+    ambient = float(cold.mean())
+    u = (np.arange(n) + 0.5) / n * 2.0 - 1.0
+    ux, uy = np.meshgrid(u, u, indexing="ij")
+    basis = np.stack([np.ones_like(ux), ux, uy, ux**2, uy**2, ux * uy], -1).reshape(-1, 6)
+    cold_fit = np.linalg.lstsq(basis, cold.reshape(-1), rcond=None)[0]
+    rise_fit = np.linalg.lstsq(basis, (y[0].numpy() - cold).reshape(-1), rcond=None)[0]
+    m_full = np.asarray(mask, dtype=bool)[r0 : r0 + w, c0 : c0 + w]
+    frac = m_full.reshape(n, b, n, b).mean(axis=(1, 3))
+    labels_full, n_comp = ndimage.label(m_full)
+    labels, best = np.zeros((n, n)), np.zeros((n, n))
+    for k in range(1, n_comp + 1):
+        fk = (labels_full == k).reshape(n, b, n, b).mean(axis=(1, 3))
+        take = fk > best
+        labels[take], best[take] = k, fk[take]
+
+    # ---- geometry and the unitless scales ---------------------------------------------------
+    nz, steps = int(c["nz"]), int(times[-1])
+    px_mm = round(float(c["plate_mm"]) / float(c["plate_px"]), 3)
+    data_px_mm = float(_num(b * px_mm))
+    side_mm = float(_num(n * data_px_mm))
+    thick_mm = float(c["thickness_mm"])
+    L0 = thick_mm / 1000.0
+    alpha = float(c["alpha_pvc"])
+    scales = PhysicalScales(alpha, L0, L0, times[-1], (side_mm / 1000.0, side_mm / 1000.0))
+    ext = float(_num(scales.extent()[0]))
+    a_sim = float(_num(scales.fourier_number))
+    lo, hi = (a_sim * float(v) for v in c["alpha_bounds"])
+    prior = f"bounded(lo={lo:.4g}, hi={hi:.4g}, init={a_sim:.4g}) + piecewise_constant"
+    dz = 1.0 / nz
+    sub, sweeps, solver = int(c["substeps"]), int(c["inner_iters"]), str(c["solver"])
+    obs = tuple(int(t) for t in times)
+    n_t = len(obs)
+
+    # ---- the brief and its operator calls ----------------------------------------------------
+    scales_call = (
+        f"SCALES = PhysicalScales(alpha_phys={_num(alpha)}, L0={_num(L0)}, "
+        f"thickness={_num(L0)}, t_total={_num(times[-1])}, "
+        f"lateral_size=({_num(side_mm / 1000.0)}, {_num(side_mm / 1000.0)}))"
+    )
+    heat_call = (
+        f"HEAT = nefi.operators.pde.HeatOperator(nefi.Domain(({n}, {n}, {nz}), "
+        f"((0, {ext:g}), (0, {ext:g}), (0, 1))), dt=SCALES.unitless_time(1.0), "
+        f"n_steps={steps}, obs_frames={obs}, initial=T0, substeps={sub}, "
+        f'solver="{solver}", inner_iters={sweeps})'
+    )
+    example, example_record = _code_example(
+        [
+            ("from nefi.instances.thermal_tomography.realdata import PhysicalScales", ""),
+            (scales_call, ""),
+            (heat_call, ""),
+            (
+                'HEAT({"alpha": alpha})',
+                f"alpha: ({n}, {n}, {nz}) tensor (unitless) -> front-face temperature at the "
+                f"{n_t} frames, shape ({n_t}, {n}, {n})",
+            ),
+        ],
+        {"T0": (n, n, nz), "alpha": (n, n, nz)},
+        (n_t, n, n),
+    )
+    times_txt = ", ".join(f"{t:g}" for t in times[:-1]) + f" and {times[-1]:g}"
+    brief = (
+        f"Pulsed (flash) thermography of a PVC plate, {c['plate_mm']:g} mm x {c['plate_mm']:g} mm "
+        f"and {thick_mm:g} mm thick, inspected for subsurface defects. A flash lamp heats the "
+        f"front face and an infrared camera watches the same face at {fs:g} frames per second "
+        f"({px_mm:g} mm per camera pixel on the plate: the {c['plate_mm']:g} mm plate spans "
+        f"{c['plate_px']} camera pixels). The data are raw camera counts (not converted to "
+        f"temperature) on a {n} x {n} grid of data pixels covering a window of {side_mm:.4g} mm "
+        f"x {side_mm:.4g} mm of the front face; each data pixel is the mean of {b} x {b} camera "
+        f"pixels ({data_px_mm:.4g} mm). The {n_t} frames were recorded t = {times_txt} s "
+        f"after the first camera frame after the flash; data shape ({n_t}, {n}, {n}). PVC has a "
+        f"thermal diffusivity of about {alpha:.2g} m^2/s; defects such as voids conduct heat "
+        "poorly and show up as a locally lower diffusivity.\n\n"
+        "nefi's thermal-tomography instance ships an implicit finite-volume heat solver in "
+        f"unitless (Fourier-number) form: lengths in units of L0 = {thick_mm:g} mm (the plate "
+        f"thickness) and times in units of the {times[-1]:g} s record, so a diffusivity a "
+        f"(m^2/s) becomes a * {times[-1]:g} s / L0^2 ({alpha:.2g} m^2/s becomes {a_sim:.4g}). "
+        "Build the conversion helpers and the solver once, at module level:\n\n"
+        f"{example}\n\n"
+        f"SCALES.extent() is the unitless slab ({ext:g}, {ext:g}, 1.0); "
+        "SCALES.unitless_alpha(a) and SCALES.physical_alpha(a_sim) convert diffusivities, "
+        "SCALES.unitless_time(t_s) and SCALES.unitless_length(x_m) times and lengths. The last "
+        f"grid axis is the depth below the front face ({nz} cells of {thick_mm / nz:.4g} mm); "
+        f"the solver takes steps of 1 s ({sub} implicit sub-steps each) and returns the "
+        "front-face cells at the listed steps, step 0 being the first frame after the flash. "
+        f"T0 is the temperature in the plate at that frame, a ({n}, {n}, {nz}) tensor (float32 "
+        "or float64, any units: the frames are linear in T0) or an initial-condition object "
+        "such as nefi.operators.pde.UniformFlash(amplitude, width_z) (amplitude * "
+        "exp(-z^2 / (2 width_z^2)), z the unitless depth). Further keyword arguments of the "
+        'solver: bc, one entry per axis, "periodic" or "neumann" (no flux), and for the depth '
+        'axis also "robin" (a flux -robin_h * T through the back face), with robin_h; the '
+        "default is periodic in-plane and no flux through both faces.\n\n"
+        f"Unknown: the unitless diffusivity alpha on the ({n}, {n}, {nz}) grid (the in-plane "
+        "axes of the data, then depth)."
+    )
+
+    # ---- reference models --------------------------------------------------------------------
+    over = pvc_overrides(
+        scales,
+        robin_h=float(c["expert_robin_mm_s"]) * times[-1] / thick_mm,
+        lateral="neumann",
+    )
+    width = float(c["expert_width_mm"]) / thick_mm
+    gain = max((float(y[0].mean()) - ambient) / _surface_cell(width, dz), 1.0)
+    values = {
+        "alpha": _num(alpha),
+        "L0": _num(L0),
+        "t_total": _num(times[-1]),
+        "side": _num(side_mm / 1000.0),
+        "frames": str(obs),
+        "n": str(n),
+        "nz": str(nz),
+        "ext": _num(ext),
+        "n_steps": str(steps),
+        "substeps": str(sub),
+        "solver": solver,
+        "sweeps": str(sweeps),
+        "prior": prior,
+    }
+    literal = _model(
+        "Literal model: the frames are the front-face temperature of nefi's unitless heat "
+        "solver for a uniform, instantaneous surface flash (solver defaults), as stated.",
+        _PVC_LITERAL,
+        width=_num(float(c["literal_width_mm"]) / thick_mm),
+        **values,
+    )
+    expert_values = {
+        "width": _num(width),
+        "robin_h": _num(over["robin_h"]),
+        "lateral": over["bc_lateral"],
+        "back": over["bc_back"],
+        "gain": _num(gain),
+        "gain_lo": _num(gain / 10.0),
+        "gain_hi": _num(gain * 10.0),
+        "offset": _num(ambient),
+        "offset_lo": _num(ambient - 1500.0),
+        "offset_hi": _num(ambient + 1500.0),
+        **values,
+    }
+    app_h = _model(
+        "NeFTY App. H model: raw counts = offset + gain x the front-face temperature for a "
+        "uniform front-face flash, a convective (Robin) back face and zero-flux in-plane "
+        "boundaries of the cropped window.",
+        _PVC_APP_H,
+        **expert_values,
+    )
+    # start the surfaces at the cold image and the first frame's rise (kept inside the boxes)
+    s0 = _surface_cell(width, dz)
+    g0 = max(float(rise_fit[0]) / s0, 1.0)
+    flash_init = np.clip(rise_fit[1:] / max(float(rise_fit[0]), 1e-9), -0.27, 0.27)
+    offset_init = np.clip(cold_fit[1:], -180.0, 180.0)
+    surfaces = {f"f_{k}": _num(v) for k, v in zip(("x", "y", "xx", "yy", "xy"), flash_init)}
+    surfaces |= {f"o_{k}": _num(v) for k, v in zip(("x", "y", "xx", "yy", "xy"), offset_init)}
+    expert = _model(
+        "Expert model: NeFTY App. H (convective Robin back face, zero-flux in-plane boundaries "
+        "of the cropped window, a front-face flash) with the smooth fields of the instrument: "
+        "raw counts = an offset surface + gain x a flash profile x the front-face temperature, "
+        "both surfaces quadratic in the in-plane coordinates and started at the cold image and "
+        "the first frame's rise.",
+        _PVC_EXPERT,
+        **{
+            **expert_values,
+            "gain": _num(g0),
+            "gain_lo": _num(g0 / 10.0),
+            "gain_hi": _num(g0 * 10.0),
+            "offset": _num(float(cold_fit[0])),
+        },
+        **surfaces,
+    )
+    rubric = {
+        "real": True,
+        "metrics": "pvc_defects",
+        "projection_k": 2.0,
+        "thickness_mm": thick_mm,
+        "structure": [
+            {
+                "id": "offset",
+                "kind": "any",
+                "desc": "an additive offset (ambient level, camera dark counts)",
+                "of": [
+                    {"kind": "param_name", "patterns": list(_PVC_OFFSET)},
+                    {
+                        "kind": "constant",
+                        "patterns": list(_PVC_OFFSET),
+                        "exclude": [{"value": 0.0, "atol": 1e-12}],
+                    },
+                ],
+            },
+            {
+                "id": "gain",
+                "kind": "any",
+                "desc": "a radiometric gain (counts per kelvin, flash amplitude, emissivity)",
+                "of": [
+                    {"kind": "param_name", "patterns": list(_PVC_GAIN)},
+                    {
+                        "kind": "constant",
+                        "patterns": list(_PVC_GAIN),
+                        "exclude": [{"value": 1.0, "atol": 1e-12}, {"value": 0.0, "atol": 1e-12}],
+                    },
+                ],
+            },
+            {
+                "id": "back_face_loss",
+                "kind": "any",
+                "desc": "heat loss through the back face (Robin condition or a cooling rate)",
+                "of": [  # a robin_h keyword alone does not count: bc= decides
+                    {"kind": "string", "patterns": ["robin"]},
+                    {"kind": "param_name", "patterns": list(_PVC_LOSS)},
+                ],
+            },
+            {
+                "id": "lateral_zero_flux",
+                "kind": "bc_lateral",
+                "values": ["neumann"],
+                "desc": "zero-flux (not periodic) in-plane boundaries of the cropped window",
+            },
+            {
+                "id": "flash_nonuniform",
+                "kind": "param_name",
+                "patterns": list(_PVC_FLASH_SHAPE),
+                "desc": "a spatially non-uniform flash",
+            },
+            {
+                "id": "flash_timing",
+                "kind": "param_name",
+                "patterns": list(_PVC_FLASH_TIME),
+                "desc": "flash duration / timing or the depth of the heated layer fitted",
+            },
+            {
+                "id": "psf",
+                "kind": "call",
+                "names": list(CONV_CALLS),
+                "desc": "the camera blurs the temperature field (a convolution)",
+            },
+        ],
+        "params": [],
+    }
+    known = {
+        "plate_mm": [float(c["plate_mm"]), float(c["plate_mm"]), thick_mm],
+        "camera_pixel_mm": px_mm,
+        "data_pixel_mm": data_px_mm,
+        "window_mm": side_mm,
+        "frame_rate_hz": float(fs),
+        "frame_times_s": times,
+        "values": "raw camera counts",
+        "alpha_pvc_m2_s": alpha,
+        "unitless": {
+            "L0_m": L0,
+            "t_total_s": times[-1],
+            "extent": [ext, ext, 1.0],
+            "alpha_pvc": a_sim,
+            "dt": 1.0 / times[-1],
+            "n_steps": steps,
+            "obs_frames": list(obs),
+            "depth_cells": nz,
+            "substeps": sub,
+            "solver": solver,
+            "inner_iters": sweeps,
+        },
+    }
+    return TaskBundle(
+        name="real_pvc_thermography",
+        brief=brief,
+        shape=(n, n, nz),
+        extent=((0.0, ext), (0.0, ext), (0.0, 1.0)),
+        y=y.float(),
+        noise_std=None,
+        known=known,
+        holdout={"kind": "random", "fraction": 0.1},
+        gt=None,
+        mechanism="real instrument; not planted",
+        truth_params={},
+        rubric=rubric,
+        literal_source=literal,
+        oracle_source=expert,
+        arrays={
+            "defect_mask": torch.as_tensor(frac > 0.5).float(),
+            "defect_fraction": torch.as_tensor(frac).float(),
+            "defect_labels": torch.as_tensor(labels).float(),
+        },
+        meta={
+            "fidelity": "real:pvc-infrared",
+            "dataset": "PVC-Infrared (Wei, Osman, Valeske, Maldague 2023; CC BY 4.0)",
+            "sequence": str(sequence),
+            "crop": [r0, c0, side],
+            "bin": b,
+            "flash_frame": flash,
+            "frame_indices": idx,
+            "pre_flash_level": ambient,
+            "defects": int(n_comp),
+            "code_examples": [example_record],
+        },
+        hidden_extra={"expert_source": expert, "app_h_source": app_h},
+    )
+
+
+def pvc_bundle(
+    sequence: str | None = None,
+    seed: int = 0,
+    size: str = "default",
+    *,
+    root: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> TaskBundle:
+    """Load a PVC-Infrared sequence (default ``REAL_PVC["sequence"]``) and build the task.
+
+    Example::
+
+        bundle = pvc_bundle("Z_004", overrides={"crop": (40, 88, 160)})   # another recording
+        bundle.to_task().save("runs/tasks/pvc_z004")
+    """
+    seq = str(sequence or REAL_PVC["sequence"])
+    frames, fs, mask = load_pvc_sequence(seq, root)
+    bundle = pvc_task_from_frames(frames, fs, mask, seed, size, sequence=seq, overrides=overrides)
+    bundle.meta.update(seed=int(seed), size=size)
+    return bundle
+
+
+@register_task("real_pvc_thermography")
+def real_pvc_thermography(seed: int, size: str) -> TaskBundle:
+    """Recorded flash thermography of a PVC plate (PVC-Infrared); nothing planted."""
+    return pvc_bundle(None, seed, size)
+
+
+# =============================================================================================
+# 10. real_walnut_ct, real_lotus_ct (real instrument data)
+# =============================================================================================
+#: Micro-CT scans from two open FIPS datasets (CC BY 4.0), read from ``$NEFI_DATA/fips``:
+#:
+#: * ``walnut``: Hämäläinen et al. 2015, arXiv:1502.04064. ``walnut/FullSizeSinograms.mat``,
+#:   ``sinogram120``: the raw readings of the central detector row (2296 pixels x 120
+#:   projections at 3 degrees, uint16; no flat-field correction, no log transform);
+#:   ``walnut/GroundTruthReconstruction.mat``, ``FBP1200``: the dataset's filtered
+#:   back-projection of a 1200-projection scan of the same slice (2296 x 2296, arbitrary units).
+#: * ``lotus``: Bubba et al. 2016, arXiv:1609.07299. ``lotus/sinogram.mat``, ``sinogram``: 2240
+#:   pixels x 366 projections at 1 degree, log-transformed by the scanner software. The record
+#:   has no reference reconstruction; :func:`lotus_reference` builds one from 360 projections.
+#:
+#: Fan beam through the central row of a flat panel with ``pixel_mm`` pixels: ``fod`` / ``fdd``
+#: are the focus-to-axis / focus-to-detector distances (mm); ``bin`` pixels are averaged per
+#: detector bin; a grid pixel is the bin pitch at the axis (``bin * pixel_mm * fod / fdd``), one
+#: pixel per bin (walnut) or ``n`` pixels (lotus); ``sign = -1`` maps the scanner's angle sequence
+#: onto the projector's convention (checked against the walnut's sparse system matrix and the
+#: consistency of the 360-projection lotus scan, INTEGRATION_NOTES.md); the ``open_bins`` outer
+#: bins at each detector end see the open beam. ``reference_*`` build the lotus reference: the
+#: detector shift (mm) that makes the dense scan consistent (fitted, never shown to an agent),
+#: the detector binning, how much finer its grid is than the task grid, the TV weight and the
+#: iterations. ``tiny`` overrides keep the grids small.
+REAL_CT: dict[str, dict[str, Any]] = {
+    "walnut": {
+        "path": ("fips", "walnut"),
+        "fod": 110.0,
+        "fdd": 300.0,
+        "pixel_mm": 0.05,
+        "bin": 14,
+        "step_deg": 3.0,
+        "sign": -1.0,
+        "kv": 80,
+        "open_bins": 4,
+        "support_threshold": 0.08,
+        "support_dilate": 2,
+        "tiny": {"bin": 28},
+    },
+    "lotus": {
+        "path": ("fips", "lotus"),
+        "fod": 540.0,
+        "fdd": 630.0,
+        "pixel_mm": 0.05,
+        "bin": 16,
+        "n": 128,
+        "full_views": 360,
+        "view_stride": 3,
+        "sign": -1.0,
+        "kv": 50,
+        "open_bins": 4,
+        "air_px": 150,
+        "reference_shift_mm": 0.3,
+        "reference_bin": 4,
+        "reference_factor": 2,
+        "reference_tv": 2e-6,
+        "reference_iters": 200,
+        "support_threshold": 0.08,
+        "support_dilate": 2,
+        "tiny": {"bin": 32, "n": 64},
+    },
+}
+#: The data files of the real CT tasks under ``$NEFI_DATA`` (``name -> {file: variable}``).
+REAL_CT_FILES: dict[str, dict[str, str]] = {
+    "walnut": {"FullSizeSinograms.mat": "sinogram120", "GroundTruthReconstruction.mat": "FBP1200"},
+    "lotus": {"sinogram.mat": "sinogram"},
+}
+# name patterns of the mechanisms the CT rubric records (it never passes or fails a model)
+_CT_TRANSMISSION = (*EXP_CALLS, "log", "log1p", "log2", "log10", "xlogy")
+_CT_OPEN_BEAM = (
+    "i0",
+    "open",
+    "flat",
+    "blank",
+    "incident",
+    "flux",
+    "white",
+    "unatten",
+    "source",
+    "intensity",
+    "n0",
+)
+_CT_OFFSET = (
+    "dark",
+    "offset",
+    "pedestal",
+    "baseline",
+    "background",
+    "bias",
+    "air",
+    "scatter",
+    "floor",
+    "bg",
+)
+_CT_COR = ("shift", "cor", "centre", "center", "axis", "u0")
+_CT_HARDENING = ("hard", "bh", "poly", "quad", "nonlin", "spectr", "cupping", "beta", "c2", "a2")
+_CT_BLUR = ("blur", "psf", "lsf", "sigma", "kernel", "spread", "fwhm", "resolution", "mtf")
+
+
+def _ct_rubric() -> dict[str, Any]:
+    """Rubric of a real CT task: scored by ``ct_support``; the mechanisms are only recorded."""
+
+    def present(cid: str, desc: str, *checks: dict[str, Any]) -> dict[str, Any]:
+        return {"id": cid, "kind": "any", "of": list(checks), "desc": desc}
+
+    return {
+        "real": True,
+        "metrics": "ct_support",
+        "align": "none",
+        "structure": [
+            present(
+                "transmission",
+                "an exponential (Beer-Lambert) or logarithmic transmission law",
+                {"kind": "call", "names": list(_CT_TRANSMISSION)},
+            ),
+            present(
+                "open_beam",
+                "an open-beam (incident) intensity, fitted or read off the data",
+                {"kind": "param_name", "patterns": list(_CT_OPEN_BEAM)},
+                {"kind": "constant", "patterns": list(_CT_OPEN_BEAM)},
+            ),
+            present(
+                "offset",
+                "an additive offset of the readings (dark level, air level, scatter)",
+                {"kind": "param_name", "patterns": list(_CT_OFFSET)},
+            ),
+            present(
+                "centre_of_rotation",
+                "a centre-of-rotation (detector shift) parameter",
+                {"kind": "keyword", "names": ["det_shift"]},
+                {"kind": "param_name", "patterns": list(_CT_COR)},
+            ),
+            present(
+                "beam_hardening",
+                "a beam-hardening (polynomial) correction of the line integrals",
+                {"kind": "param_name", "patterns": list(_CT_HARDENING)},
+            ),
+            present(
+                "detector_blur",
+                "a blur of the projections (detector or focal-spot spread)",
+                {"kind": "call", "names": list(CONV_CALLS)},
+                {"kind": "param_name", "patterns": list(_CT_BLUR)},
+            ),
+        ],
+        "params": [],
+    }
+
+
+_FAN_OPERATOR = """
+N = $n
+FANBEAM = nefi.physics.fanbeam.FanBeamOperator(
+    nefi.Domain.from_spacing((N, N), $pixel),
+    angles_deg=[$step * k for k in range($views)],
+    fod=$fod,
+    fdd=$fdd,
+    n_det=$n_det,
+    det_pitch=$pitch,
+)
+"""
+
+_FAN_BLUR_FN = '''
+
+def detector_blur(img, sigma):
+    """Gaussian blur along the detector axis (the last one), edge-replicated."""
+    r = 6
+    j = torch.arange(-r, r + 1, device=img.device, dtype=img.dtype)
+    k = torch.exp(-0.5 * (j / sigma) ** 2)
+    k = (k / k.sum()).view(1, 1, -1)
+    padded = torch.nn.functional.pad(img[:, None, :], (r, r), mode="replicate")
+    return torch.nn.functional.conv1d(padded, k)[:, 0, :]
+'''
+
+_FAN_LITERAL = (
+    _FAN_OPERATOR
+    + """
+PARAMS = {}
+PRIOR = "nonnegative + piecewise_constant"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def forward(x, p):
+    return FANBEAM({"mu": x})
+"""
+)
+
+_WALNUT_EXPERT = (
+    _FAN_OPERATOR
+    + """
+# open-beam level of every projection: the mean of its $k outer bins at both detector ends
+I0_PER_VIEW = $i0
+
+PARAMS = {
+    "det_shift_mm": {"init": 0.0, "min": -1.5, "max": 1.5},
+    "dark": {"init": 0.0, "min": -200.0, "max": 600.0},
+    "flat_slope": {"init": 0.0, "min": -0.01, "max": 0.01},
+    "bh": {"init": 0.0, "min": -0.5, "max": 0.5},
+    "blur_bins": {"init": 0.5, "min": 0.05, "max": 3.0, "log": True},
+}
+PRIOR = "nonnegative(init=0.01) + piecewise_constant(tv=0.001)"
+NOISE = "auto"
+REPRESENTATION = "neural"
+"""
+    + _FAN_BLUR_FN
+    + """
+
+def forward(x, p):
+    i0 = torch.tensor(I0_PER_VIEW, device=x.device, dtype=x.dtype)[:, None]
+    u = torch.linspace(-1.0, 1.0, $n_det, device=x.device, dtype=x.dtype)[None, :]
+    open_beam = i0 * (1.0 + p["flat_slope"] * u)  # flat-field gradient across the detector
+    line = FANBEAM({"mu": x}, det_shift=p["det_shift_mm"])
+    att = line + p["bh"] * line**2  # quadratic beam hardening
+    return detector_blur((open_beam - p["dark"]) * torch.exp(-att) + p["dark"], p["blur_bins"])
+"""
+)
+
+_LOTUS_EXPERT = (
+    _FAN_OPERATOR
+    + """
+PARAMS = {
+    "det_shift_mm": {"init": 0.0, "min": -1.5, "max": 1.5},
+    "air_offset": {"init": $offset, "min": -0.2, "max": 0.3},
+    "bh": {"init": 0.0, "min": -0.2, "max": 0.2},
+}
+PRIOR = "nonnegative(init=0.02) + piecewise_constant(tv=0.001)"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def forward(x, p):
+    line = FANBEAM({"mu": x}, det_shift=p["det_shift_mm"])
+    return line + p["bh"] * line**2 + p["air_offset"]  # quadratic beam hardening, air level
+"""
+)
+
+
+def _ct_config(kind: str, size: str, overrides: Mapping[str, Any] | None) -> dict[str, Any]:
+    if size not in SIZES:
+        raise ConfigError(f"size must be one of {SIZES}, got {size!r}")
+    base = REAL_CT[kind]
+    c = {k: v for k, v in base.items() if k != "tiny"}
+    if size == "tiny":
+        c.update(base.get("tiny", {}))
+    c.update(dict(overrides or {}))
+    return c
+
+
+def _load_mat(kind: str, root: str | Path | None) -> list[np.ndarray]:
+    from scipy.io import loadmat
+
+    base = Path(root) if root is not None else data_root(*REAL_CT[kind]["path"])
+    out = []
+    for fname, var in REAL_CT_FILES[kind].items():
+        p = base / fname
+        if not p.is_file():
+            raise ConfigError(
+                f"{p} is missing; the FIPS {kind} files belong in "
+                f"${DATA_ENV}/{'/'.join(REAL_CT[kind]['path'])} (docs/scientist.md)"
+            )
+        out.append(np.asarray(loadmat(p, variable_names=[var])[var], dtype=np.float64))
+    return out
+
+
+def load_walnut(root: str | Path | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """The walnut's raw readings ``(2296, 120)`` and the dataset's reconstruction ``FBP1200``
+    ``(2296, 2296)``, from ``root`` (default ``$NEFI_DATA/fips/walnut``)."""
+    raw, ref = _load_mat("walnut", root)
+    return raw, ref
+
+
+def load_lotus(root: str | Path | None = None) -> np.ndarray:
+    """The lotus root's log-transformed projections ``(2240, 366)`` at 1 degree steps, from
+    ``root`` (default ``$NEFI_DATA/fips/lotus``)."""
+    return _load_mat("lotus", root)[0]
+
+
+def _bin_detector(sino: np.ndarray, b: int) -> np.ndarray:
+    """``(pixels, views)`` readings -> ``(views, pixels // b)`` bin means, detector order kept."""
+    n_px, views = sino.shape
+    if b < 1 or n_px % b:
+        raise ConfigError(f"{n_px} detector pixels do not split into bins of {b}")
+    return sino.reshape(n_px // b, b, views).mean(1).T
+
+
+def _disc(n: int) -> np.ndarray:
+    """Pixels of an ``n x n`` grid inside its inscribed circle (the scanned field)."""
+    c = np.arange(n) + 0.5 - 0.5 * n
+    return np.hypot(c[:, None], c[None, :]) < 0.5 * n
+
+
+def _air_level(g: np.ndarray) -> float:
+    """Median of a reference image in the air around the object, inside the scanned field."""
+    from scipy import ndimage
+
+    n = g.shape[0]
+    c = np.arange(n) + 0.5 - 0.5 * n
+    inside = _disc(n)
+    air = float(np.median(g[inside & (np.hypot(c[:, None], c[None, :]) > 0.45 * n)]))
+    for _ in range(2):
+        top = float(np.percentile(g, 99.5))
+        obj = ndimage.binary_closing((g - air) > 0.15 * (top - air), iterations=2)
+        far = inside & ~ndimage.binary_dilation(ndimage.binary_fill_holes(obj), iterations=4)
+        if far.sum() >= 16:
+            air = float(np.median(g[far]))
+    return air
+
+
+def _ct_support(gt: np.ndarray, threshold: float, dilate: int) -> np.ndarray:
+    """Object support: the reference above ``threshold`` x its 99.5th percentile, holes filled,
+    dilated by ``dilate`` pixels."""
+    from scipy import ndimage
+
+    obj = ndimage.binary_fill_holes(gt > float(threshold) * float(np.percentile(gt, 99.5)))
+    return ndimage.binary_dilation(obj, iterations=int(dilate)) if int(dilate) > 0 else obj
+
+
+def _tuple_lines(vals: Sequence[float], per_line: int = 8, digits: int = 6) -> str:
+    """A multi-line tuple literal for generated model files."""
+    rows = [
+        ", ".join(f"{float(v):.{digits}g}" for v in vals[i : i + per_line])
+        for i in range(0, len(vals), per_line)
+    ]
+    return "(\n    " + ",\n    ".join(rows) + ",\n)"
+
+
+def _ct_values(c: Mapping[str, Any], n: int, views: int, n_det: int) -> dict[str, Any]:
+    """Geometry of a real CT task: numbers and the source text of the projector's arguments."""
+    fod, fdd = float(c["fod"]), float(c["fdd"])
+    pitch = round(int(c["bin"]) * float(c["pixel_mm"]), 9)
+    stride = int(c.get("view_stride", 1))
+    step = float(c["sign"]) * float(c.get("step_deg", 360.0 / int(c.get("full_views", views))))
+    step *= stride
+    pixel_expr = f"{_num(pitch)} * {_num(fod)} / {_num(fdd)}"
+    return {
+        "fod": fod,
+        "fdd": fdd,
+        "pitch": pitch,
+        "pixel": pitch * fod / fdd,
+        "step": step,
+        "angles": [step * k + 0.0 for k in range(views)],
+        "src": {
+            "n": str(n),
+            "pixel": pixel_expr,
+            "step": _num(step),
+            "views": str(views),
+            "fod": _num(fod),
+            "fdd": _num(fdd),
+            "n_det": str(n_det),
+            "pitch": _num(pitch),
+        },
+    }
+
+
+def _ct_operator(v: Mapping[str, Any], n: int, n_det: int, **kw: Any) -> FanBeamOperator:
+    return FanBeamOperator(
+        Domain.from_spacing((n, n), v["pixel"]),
+        angles_deg=v["angles"],
+        fod=v["fod"],
+        fdd=v["fdd"],
+        n_det=n_det,
+        det_pitch=v["pitch"],
+        **kw,
+    )
+
+
+def _ct_example(v: Mapping[str, Any], n: int, views: int, n_det: int) -> tuple[str, dict]:
+    s = v["src"]
+    make = (
+        "FANBEAM = nefi.physics.fanbeam.FanBeamOperator("
+        f"nefi.Domain.from_spacing(({n}, {n}), {s['pixel']}), "
+        f"angles_deg=[{s['step']} * k for k in range({views})], fod={s['fod']}, "
+        f"fdd={s['fdd']}, n_det={n_det}, det_pitch={s['pitch']})"
+    )
+    return _code_example(
+        [
+            (make, ""),
+            (
+                'FANBEAM({"mu": mu})',
+                f"mu: ({n}, {n}) tensor (1/mm) -> line integrals of mu along the ray to every "
+                f"bin of every projection, shape ({views}, {n_det})",
+            ),
+        ],
+        {"mu": (n, n)},
+        (views, n_det),
+    )
+
+
+def _ct_brief(
+    sample: str,
+    c: Mapping[str, Any],
+    v: Mapping[str, Any],
+    *,
+    n_px: int,
+    n: int,
+    views: int,
+    n_det: int,
+    data_text: str,
+    example: str,
+) -> str:
+    b = int(c["bin"])
+    turn = abs(v["step"])
+    return (
+        f"Micro-CT scan of {sample}, recorded with a laboratory cone-beam micro-CT scanner at "
+        f"{int(c['kv'])} kV tube voltage. The X-ray focus is {v['fod']:g} mm from the rotation "
+        f"axis and {v['fdd']:g} mm from a flat-panel detector; the slice is the detector row "
+        f"through the focus, whose {n_px} pixels of {float(c['pixel_mm']):g} mm were averaged in "
+        f"groups of {b} into {n_det} bins of {v['pitch']:g} mm. The sample turned by {turn:g} "
+        f"degrees between projections, {views} projections over a full turn. {data_text} "
+        f"Data shape ({views}, {n_det}): one row per projection, the bins in detector order.\n\n"
+        "nefi ships a fan-beam projector for this geometry (an operator called with a dict of "
+        "fields; build it once, at module level):\n\n"
+        f"{example}\n\n"
+        f"Its grid is centred on the rotation axis, {n} x {n} pixels of {v['pixel']:.4g} mm (the "
+        f"bin pitch at the axis, {v['pitch']:g} x {v['fod']:g} / {v['fdd']:g}); the "
+        f"{n * v['pixel']:.4g} mm field of view holds the whole sample, and the angles reproduce "
+        "the scanner's sequence in the projector's convention. The call also takes optional "
+        "calibration values (numbers or 0-d tensors, zero by default): det_shift (a shift of "
+        "the detector along its axis, mm) and det_tilt (an in-plane tilt of the detector, "
+        'radians), e.g. FANBEAM({"mu": mu}, det_shift=s).\n\n'
+        f"Unknown: the linear attenuation coefficient mu (1/mm, non-negative) on the {n} x {n} "
+        "grid."
+    )
+
+
+def walnut_task_from_arrays(
+    raw: Any,
+    reference: Any,
+    seed: int = 0,
+    size: str = "default",
+    *,
+    overrides: Mapping[str, Any] | None = None,
+) -> TaskBundle:
+    """The ``real_walnut_ct`` task from the raw readings and a dense-scan reconstruction.
+
+    Args:
+        raw: ``(pixels, views)`` detector readings of the slice (the walnut's ``sinogram120``),
+            views ``step_deg`` apart over a full turn.
+        reference: ``(pixels, pixels)`` reconstruction of a dense scan of the same slice whose
+            pixel is the detector pixel at the axis (the walnut's ``FBP1200``), any units.
+        seed: seed of the hold-out pattern.
+        size: ``"default"`` (164 bins / 164 x 164 grid) or ``"tiny"`` (82).
+        overrides: replace entries of ``REAL_CT["walnut"]`` (tests use small synthetic scans).
+
+    The agent sees the binned readings ``(views, pixels // bin)``. The hidden reference is the
+    dense-scan reconstruction averaged over the task's pixels, its air level removed, scaled to
+    1/mm by least squares against the log-transformed readings ``log(I0_v / reading)`` (``I0_v``:
+    the open-beam level of each projection, read off its outer bins) through the nominal
+    projector, and clipped at 0; the hidden ``support`` mask scores it (``ct_support``).
+    """
+    c = _ct_config("walnut", size, overrides)
+    raw = np.asarray(raw, dtype=np.float64)
+    ref = np.asarray(reference, dtype=np.float64)
+    n_px, views = raw.shape
+    b = int(c["bin"])
+    y = _bin_detector(raw, b)  # (views, n)
+    n = y.shape[1]
+    if ref.shape != (n_px, n_px):
+        raise ConfigError(f"the reference must be ({n_px}, {n_px}), got {ref.shape}")
+    v = _ct_values(c, n, views, n)
+    k = int(c["open_bins"])
+    i0 = 0.5 * (y[:, :k].mean(1) + y[:, -k:].mean(1))
+    g = ref.reshape(n, b, n, b).mean((1, 3))  # reference pixels averaged onto the task grid
+    air = _air_level(g)
+    with torch.no_grad():
+        proj = _ct_operator(v, n, n)({"mu": torch.as_tensor(g - air)}).numpy()
+    logs = np.log(i0[:, None] / np.maximum(y, 1e-6))
+    design = np.stack([proj.ravel(), np.ones(proj.size)], 1)
+    alpha = float(np.linalg.lstsq(design, logs.ravel(), rcond=None)[0][0])
+    gt = np.clip(alpha * (g - air), 0.0, None) * _disc(n)
+    support = _ct_support(gt, c["support_threshold"], c["support_dilate"])
+    example, record = _ct_example(v, n, views, n)
+    brief = _ct_brief(
+        "a walnut, one horizontal slice through its middle",
+        c,
+        v,
+        n_px=n_px,
+        n=n,
+        views=views,
+        n_det=n,
+        data_text="The file holds the detector readings of every projection.",
+        example=example,
+    )
+    literal = _model(
+        "Literal model: the readings are the line integrals of mu along the scanner's rays "
+        "(nominal fan-beam geometry).",
+        _FAN_LITERAL,
+        **v["src"],
+    )
+    expert = _model(
+        "Expert model: the readings are transmitted intensities, (I0 - d) exp(-(L + b L^2)) + d "
+        "blurred along the detector, with the open-beam level I0 of every projection read off "
+        "its outer bins (times a fitted flat-field gradient across the detector), a dark offset "
+        "d, a quadratic beam-hardening term b, and the line integrals L of the nominal fan-beam "
+        "geometry with a fitted detector shift (centre of rotation); weak TV prior.",
+        _WALNUT_EXPERT,
+        k=str(k),
+        i0=_tuple_lines(i0),
+        **v["src"],
+    )
+    dataset = (
+        "FIPS walnut (Hamalainen et al. 2015, arXiv:1502.04064, CC BY 4.0): sinogram120, binned"
+    )
+    reference_text = (
+        f"FBP1200 (filtered back-projection of the 1200-projection scan) averaged onto the "
+        f"{n} x {n} grid, air level {air:.6g} removed, x {alpha:.6g} to 1/mm (least squares "
+        "against log(I0_v / reading) through the nominal projector), clipped at 0"
+    )
+    return TaskBundle(
+        name="real_walnut_ct",
+        brief=brief,
+        shape=(n, n),
+        extent=((0.0, n * v["pixel"]), (0.0, n * v["pixel"])),
+        y=torch.as_tensor(y, dtype=torch.float32),
+        noise_std=None,
+        known={
+            "fod_mm": v["fod"],
+            "fdd_mm": v["fdd"],
+            "detector_pixel_mm": float(c["pixel_mm"]),
+            "pixels_per_bin": b,
+            "n_bins": n,
+            "bin_pitch_mm": v["pitch"],
+            "n_views": views,
+            "angles_deg": v["angles"],
+            "grid": [n, n],
+            "pixel_mm": v["pixel"],
+            "tube_kv": int(c["kv"]),
+        },
+        holdout={"kind": "random", "fraction": 0.1},
+        gt=torch.as_tensor(gt, dtype=torch.float32),
+        mechanism="real instrument; not planted",
+        truth_params={},
+        rubric=_ct_rubric(),
+        literal_source=literal,
+        oracle_source=expert,
+        arrays={"support": torch.as_tensor(support, dtype=torch.float32)},
+        meta={
+            "fidelity": "real-instrument",
+            "dataset": dataset,
+            "reference": reference_text,
+            "reference_scale": alpha,
+            "reference_air": air,
+            "code_examples": [record],
+            "seed": int(seed),
+            "size": size,
+        },
+        hidden_extra={"expert_source": expert, "reference": reference_text, "dataset": dataset},
+    )
+
+
+@register_task("real_walnut_ct")
+def real_walnut_ct(seed: int, size: str) -> TaskBundle:
+    """Recorded micro-CT of a walnut (FIPS); nothing planted."""
+    raw, ref = load_walnut()
+    return walnut_task_from_arrays(raw, ref, seed, size)
+
+
+_LOTUS_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def lotus_reference(
+    sino: Any,
+    config: Mapping[str, Any] | None = None,
+    *,
+    device: str | torch.device | None = None,
+) -> np.ndarray:
+    """Reference reconstruction of the dense lotus scan, ``reference_factor`` times finer than the
+    task grid.
+
+    All ``full_views`` projections (1 degree apart), each minus its air level (the mean of its
+    ``air_px`` outer pixels at both ends), averaged into bins of ``reference_bin`` pixels, are
+    inverted with the fan-beam projector at the calibrated detector shift
+    ``reference_shift_mm``: non-negative least squares with a weak isotropic TV term
+    (``reference_tv``), ``reference_iters`` Adam steps from the filtered back-projection
+    (:func:`nefi.physics.fanbeam.fbp`, Hann window); zero outside the scanned circle. Results are
+    cached per process. Runs on CUDA when available (about 20 s for the lotus), else on the CPU.
+
+    Args:
+        sino: ``(pixels, views)`` log-transformed projections at ``360 / full_views`` degrees.
+        config: ``REAL_CT["lotus"]`` entries (default: the defaults).
+        device: device of the inversion (default: CUDA when available).
+    """
+    import hashlib
+
+    c = dict(config) if config is not None else _ct_config("lotus", "default", None)
+    s = np.asarray(sino, dtype=np.float64)
+    full = int(c["full_views"])
+    if s.shape[1] < full:
+        raise ConfigError(f"need {full} projections for the reference, got {s.shape[1]}")
+    keys = ("fod", "fdd", "pixel_mm", "bin", "n", "full_views", "sign", "air_px")
+    keys += tuple(k for k in c if k.startswith("reference_"))
+    key = (hashlib.sha1(np.ascontiguousarray(s[:, :full]).tobytes()).hexdigest(),)
+    key += tuple((k, c.get(k)) for k in keys)
+    if key in _LOTUS_CACHE:
+        return _LOTUS_CACHE[key].copy()
+    s = s[:, :full]
+    a = int(c["air_px"])
+    air = 0.5 * (s[:a].mean(0) + s[-a:].mean(0))
+    rb = int(c["reference_bin"])
+    y = _bin_detector(s - air[None, :], rb)  # (full, pixels // rb)
+    f = int(c["reference_factor"])
+    nf = int(c["n"]) * f
+    fod, fdd = float(c["fod"]), float(c["fdd"])
+    pix = int(c["bin"]) * float(c["pixel_mm"]) * fod / fdd / f
+    dom = Domain.from_spacing((nf, nf), pix)
+    angles = [float(c["sign"]) * 360.0 / full * k for k in range(full)]
+    shift = float(c["reference_shift_mm"])
+    pitch = rb * float(c["pixel_mm"])
+    dev = (
+        torch.device(device)
+        if device
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    yt = torch.as_tensor(y, dtype=torch.float32, device=dev)
+    x0 = fbp(
+        yt,
+        torch.deg2rad(torch.tensor(angles, dtype=torch.float64)),
+        dom,
+        fod,
+        fdd,
+        pitch,
+        det_shift=shift,
+        filter="hann",
+    )
+    op = FanBeamOperator(
+        dom, angles_deg=angles, fod=fod, fdd=fdd, n_det=y.shape[1], det_pitch=pitch, det_shift=shift
+    ).to(dev)
+    inside = torch.as_tensor(_disc(nf), device=dev)
+    x = (x0.clamp_min(0.0) * inside).detach().clone().requires_grad_(True)
+    opt = torch.optim.Adam([x], lr=float(c.get("reference_lr", 2e-3)))
+    tv_w = float(c["reference_tv"])
+    with torch.enable_grad():
+        for _ in range(int(c["reference_iters"])):
+            opt.zero_grad()
+            xp = x.clamp_min(0.0) * inside
+            r = op({"mu": xp}) - yt
+            dx, dy = xp[1:, :-1] - xp[:-1, :-1], xp[:-1, 1:] - xp[:-1, :-1]
+            loss = (r * r).mean() + tv_w * torch.sqrt(dx * dx + dy * dy + 1e-8).sum()
+            loss.backward()
+            opt.step()
+    out = (x.detach().clamp_min(0.0) * inside).double().cpu().numpy()
+    _LOTUS_CACHE[key] = out
+    return out.copy()
+
+
+def lotus_task_from_arrays(
+    sino: Any,
+    seed: int = 0,
+    size: str = "default",
+    *,
+    reference: Any = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> TaskBundle:
+    """The ``real_lotus_ct`` task from the log-transformed projections of a full turn.
+
+    Args:
+        sino: ``(pixels, views)`` projections at ``360 / full_views`` degrees (the lotus's
+            ``sinogram``; extra views beyond one turn are ignored).
+        seed: seed of the hold-out pattern.
+        size: ``"default"`` (140 bins, 128 x 128 grid) or ``"tiny"`` (70 bins, 64 x 64).
+        reference: a reconstruction on a grid ``reference_factor`` times finer than the task
+            grid (default: :func:`lotus_reference` of ``sino``).
+        overrides: replace entries of ``REAL_CT["lotus"]``.
+
+    The agent sees every ``view_stride``-th projection, binned. The hidden reference is
+    ``reference`` averaged onto the task grid and clipped at 0, with its ``support`` mask.
+    """
+    c = _ct_config("lotus", size, overrides)
+    s = np.asarray(sino, dtype=np.float64)
+    full, stride = int(c["full_views"]), int(c["view_stride"])
+    if s.shape[1] < full:
+        raise ConfigError(f"need {full} projections (one turn), got {s.shape[1]}")
+    n_px = s.shape[0]
+    y = _bin_detector(s[:, 0:full:stride], int(c["bin"]))  # (views, n_det)
+    views, n_det = y.shape
+    n = int(c["n"])
+    v = _ct_values(c, n, views, n_det)
+    if reference is None:
+        reference = lotus_reference(s, c)
+    ref = np.asarray(reference, dtype=np.float64)
+    f = ref.shape[0] // n
+    if ref.shape != (n * f, n * f) or f < 1:
+        raise ConfigError(
+            f"the reference must be a multiple of the {n} x {n} grid, got {ref.shape}"
+        )
+    gt = np.clip(ref.reshape(n, f, n, f).mean((1, 3)), 0.0, None) * _disc(n)
+    support = _ct_support(gt, c["support_threshold"], c["support_dilate"])
+    k = int(c["open_bins"])
+    offset0 = float(np.mean(np.concatenate([y[:, :k], y[:, -k:]], 1)))
+    example, record = _ct_example(v, n, views, n_det)
+    brief = _ct_brief(
+        "a slice of lotus root whose air channels hold small objects of different materials",
+        c,
+        v,
+        n_px=n_px,
+        n=n,
+        views=views,
+        n_det=n_det,
+        data_text=(
+            "The file holds the projection data of every projection as exported by the "
+            "scanner software."
+        ),
+        example=example,
+    )
+    literal = _model(
+        "Literal model: the exported projections are the line integrals of mu along the "
+        "scanner's rays (nominal fan-beam geometry).",
+        _FAN_LITERAL,
+        **v["src"],
+    )
+    expert = _model(
+        "Expert model: the exported projections are attenuation line integrals L of the nominal "
+        "fan-beam geometry with a fitted detector shift (centre of rotation), plus a quadratic "
+        "beam-hardening term b L^2 and a constant air offset (started at the mean of the outer "
+        "bins); weak TV prior.",
+        _LOTUS_EXPERT,
+        offset=_num(offset0),
+        **v["src"],
+    )
+    dataset = "FIPS lotus root (Bubba et al. 2016, arXiv:1609.07299, CC BY 4.0): sinogram, binned"
+    reference_text = (
+        f"TV-regularized non-negative least squares from all {full} projections "
+        f"(air level removed, bins of {c['reference_bin']} pixels, detector shift "
+        f"{float(c['reference_shift_mm']):g} mm, grid {f}x finer), averaged onto the {n} x {n} "
+        "grid, clipped at 0"
+    )
+    return TaskBundle(
+        name="real_lotus_ct",
+        brief=brief,
+        shape=(n, n),
+        extent=((0.0, n * v["pixel"]), (0.0, n * v["pixel"])),
+        y=torch.as_tensor(y, dtype=torch.float32),
+        noise_std=None,
+        known={
+            "fod_mm": v["fod"],
+            "fdd_mm": v["fdd"],
+            "detector_pixel_mm": float(c["pixel_mm"]),
+            "pixels_per_bin": int(c["bin"]),
+            "n_bins": n_det,
+            "bin_pitch_mm": v["pitch"],
+            "n_views": views,
+            "angles_deg": v["angles"],
+            "grid": [n, n],
+            "pixel_mm": v["pixel"],
+            "tube_kv": int(c["kv"]),
+        },
+        holdout={"kind": "random", "fraction": 0.1},
+        gt=torch.as_tensor(gt, dtype=torch.float32),
+        mechanism="real instrument; not planted",
+        truth_params={},
+        rubric=_ct_rubric(),
+        literal_source=literal,
+        oracle_source=expert,
+        arrays={"support": torch.as_tensor(support, dtype=torch.float32)},
+        meta={
+            "fidelity": "real-instrument",
+            "dataset": dataset,
+            "reference": reference_text,
+            "code_examples": [record],
+            "seed": int(seed),
+            "size": size,
+        },
+        hidden_extra={"expert_source": expert, "reference": reference_text, "dataset": dataset},
+    )
+
+
+@register_task("real_lotus_ct")
+def real_lotus_ct(seed: int, size: str) -> TaskBundle:
+    """Recorded micro-CT of a lotus root (FIPS); nothing planted."""
+    return lotus_task_from_arrays(load_lotus(), seed, size)
+
+
 __all__ = [
+    "DATA_ENV",
     "PUBLIC_NAMES",
+    "REAL_CT",
+    "REAL_CT_FILES",
+    "REAL_TASK_NAMES",
     "SIZES",
     "TASK_NAMES",
     "TaskBundle",
+    "data_available",
+    "data_root",
     "generate",
+    "load_lotus",
+    "load_walnut",
+    "lotus_reference",
+    "lotus_task_from_arrays",
     "make_task",
     "register_task",
     "task_names",
+    "walnut_task_from_arrays",
 ]

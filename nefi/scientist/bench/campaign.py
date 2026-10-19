@@ -66,7 +66,7 @@ from typing import Any
 from ...bench.report import format_mean_ci, markdown_table, mean_ci
 from ...errors import ConfigError
 from .evaluate import evaluate, write_result
-from .tasks import PUBLIC_NAMES, TASK_NAMES, make_task
+from .tasks import PUBLIC_NAMES, REAL_TASK_NAMES, TASK_NAMES, make_task
 
 log = logging.getLogger("nefi.scientist.bench")
 
@@ -139,6 +139,15 @@ COLUMNS: tuple[str, ...] = (
     "backend",
     "run_dir",
     "error",
+    # real-instrument tasks (no pixel truth): the mechanisms a model contains and the
+    # dataset-label metrics (``evaluate.register_real_metric``)
+    "mechanisms_present",
+    "iou_2d",
+    "dice_2d",
+    "precision_2d",
+    "recall_2d",
+    "defects_detected",
+    "defects_total",
 )
 _INT_COLS = {
     "seed",
@@ -152,6 +161,8 @@ _INT_COLS = {
     "cache_creation_input_tokens",
     "total_tokens",
     "requests",
+    "defects_detected",
+    "defects_total",
 }
 _BOOL_COLS = {"ok", "accepted", "fit_ok"}
 _TEXT_COLS = {
@@ -171,6 +182,7 @@ _TEXT_COLS = {
     "backend",
     "run_dir",
     "error",
+    "mechanisms_present",
 }
 
 
@@ -867,12 +879,16 @@ def fill_gains(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def rows_to_csv(rows: Sequence[Mapping[str, Any]]) -> str:
-    """``results.csv`` text (:data:`COLUMNS`)."""
+    """``results.csv`` text (:data:`COLUMNS`; ``mechanisms_present`` joined with ``;``)."""
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=list(COLUMNS), extrasaction="ignore", lineterminator="\n")
     w.writeheader()
     for r in rows:
-        w.writerow({c: _cell(r.get(c)) for c in COLUMNS})
+        row = {c: _cell(r.get(c)) for c in COLUMNS}
+        present = r.get("mechanisms_present")
+        if isinstance(present, list | tuple):
+            row["mechanisms_present"] = ";".join(str(m) for m in present)
+        w.writerow(row)
     return buf.getvalue()
 
 
@@ -932,11 +948,111 @@ def _order(values: Iterable[str], preferred: Sequence[str]) -> list[str]:
     return [v for v in preferred if v in vals] + sorted(v for v in vals if v not in preferred)
 
 
+def is_real_row(r: Mapping[str, Any]) -> bool:
+    """True for a result of a real-instrument task (no planted mechanism, no pixel truth)."""
+    return r.get("mechanism") == "real" or str(r.get("task")) in REAL_TASK_NAMES
+
+
 def results_tables(rows: Sequence[Mapping[str, Any]]) -> str:
-    """The markdown tables of a campaign (mean ± 95 % CI over seeds, Student t)."""
+    """The markdown tables of a campaign (mean ± 95 % CI over seeds, Student t): the
+    hidden-physics tables of the simulated tasks and, for real-instrument tasks, a separate
+    table (:func:`real_tables`)."""
     rows = list(rows)
     if not rows:
         return "_no results yet_\n"
+    real = [r for r in rows if is_real_row(r)]
+    simulated = [r for r in rows if not is_real_row(r)]
+    out = [_simulated_tables(simulated)] if simulated else []
+    if real:
+        out.append(real_tables(real))
+    return "\n".join(out)
+
+
+def _present_counts(g: Sequence[Mapping[str, Any]]) -> str:
+    counts: dict[str, int] = defaultdict(int)
+    for r in g:
+        v = r.get("mechanisms_present")
+        if isinstance(v, str):
+            v = [s for s in v.split(";") if s]
+        for m in v or []:
+            counts[str(m)] += 1
+    if not counts:
+        return "—"
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ", ".join(f"{k} {c}/{len(g)}" for k, c in items)
+
+
+def real_tables(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The real-instrument table: the task's dataset-label metrics (2-D defect IoU / Dice and
+    defects found for thermography, PSNR / SSIM against a reference reconstruction for CT), the
+    hold-out fit and the mechanisms each model contains (recorded, never pass / fail). The
+    ``oracle`` condition of a real task runs its expert reference model."""
+    headers = [
+        "task",
+        "condition",
+        "model",
+        "n",
+        "IoU 2-D ↑",
+        "Dice 2-D ↑",
+        "defects found",
+        "PSNR (dB) ↑",
+        "SSIM ↑",
+        "χ_holdout",
+        "mechanisms present",
+        "rounds",
+        "agent time (s)",
+        "experiment time (s)",
+    ]
+    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for r in rows:
+        groups[(str(r["task"]), str(r["condition"]), _model_label(r))].append(r)
+
+    def order(item: tuple[tuple[str, str, str], Any]) -> tuple:
+        (task, cond, model), _ = item
+        return (task, CONDITIONS.index(cond) if cond in CONDITIONS else 99, model)
+
+    body = []
+    for (task, cond, model), g in sorted(groups.items(), key=order):
+        totals = [float(r["defects_total"]) for r in g if _finite(r.get("defects_total"))]
+        found = "—"
+        if totals:
+            found = f"{_ci((r.get('defects_detected') for r in g), 2)} / {int(max(totals))}"
+        body.append(
+            [
+                task,
+                "expert" if cond == "oracle" else cond,
+                model,
+                len(g),
+                _ci(r.get("iou_2d") for r in g),
+                _ci(r.get("dice_2d") for r in g),
+                found,
+                _ci(r.get("psnr") for r in g),
+                _ci(r.get("ssim") for r in g),
+                _ci((r.get("chi_holdout") for r in g), 3),
+                _present_counts(g),
+                _ci((r.get("rounds") for r in g), 2),
+                _ci((r.get("agent_seconds") for r in g), 3),
+                _ci((r.get("active_seconds", r.get("compute_seconds")) for r in g), 3),
+            ]
+        )
+    return "\n".join(
+        [
+            "### Real instrument data",
+            "",
+            "Recorded data, no planted mechanism and no pixel truth: each task is scored by the "
+            "labels its dataset provides, and `mechanisms present` counts the runs whose model "
+            "contains each mechanism (a record, not a verdict). `expert` is the task's reference "
+            "model. Seeds change the hold-out pattern and the initialization only.",
+            "",
+            markdown_table(headers, body),
+            "",
+        ]
+    )
+
+
+def _simulated_tables(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The hidden-physics tables of the simulated tasks."""
+    rows = list(rows)
     tasks = _order((str(r["task"]) for r in rows), TASK_NAMES)
     conds = _order((str(r["condition"]) for r in rows), CONDITIONS)
     out: list[str] = []
@@ -1082,7 +1198,7 @@ def make_figures(out: str | Path, rows: Sequence[Mapping[str, Any]]) -> dict[str
     out_p = Path(out)
     fig_dir = out_p / FIGURES_DIR
     made: dict[str, str] = {}
-    rows = list(rows)
+    rows = [r for r in rows if not is_real_row(r)]  # real tasks have no PSNR against a truth
     curves = _rounds_curves(out_p)
     if rows or curves:
         fig_dir.mkdir(parents=True, exist_ok=True)
@@ -1171,7 +1287,8 @@ def report(results_dir: str | Path) -> str:
         "seed, `oracle gap` = PSNR(oracle) − PSNR(run); `fit_ok` means 0.8 ≤ χ_holdout ≤ 1.25; "
         "`recovered` means the hidden mechanism passed the task rubric. `agent time` runs from "
         "the agent's first command to the end of its session; `experiment time` is the "
-        "wall-clock time of the experiments (sandbox start to evidence).",
+        "wall-clock time of the experiments (sandbox start to evidence). Real-instrument "
+        "tasks are reported in their own table.",
         "",
         results_tables(rows),
     ]
@@ -1197,12 +1314,14 @@ __all__ = [
     "fill_gains",
     "grid",
     "hidden_dir",
+    "is_real_row",
     "load_results",
     "make_figures",
     "parse_shard",
     "prepare",
     "public_name",
     "read_results_csv",
+    "real_tables",
     "report",
     "results_tables",
     "rows_to_csv",

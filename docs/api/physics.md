@@ -116,6 +116,40 @@ Solve ``−∇·(σ∇u) + κu = f`` (matrix-free Jacobi-PCG) for one or many ri
 
 Weighted area-average of sparse observations onto a coarser (or equal) grid.
 
+## `nefi.physics.fanbeam`
+
+Differentiable 2-D fan-beam X-ray transform for a flat detector (ray-driven, ``grid_sample``).
+
+### `class FanBeamOperator(domain: Domain, angles: Sequence[float] | torch.Tensor | None = None, fod: float = 1.0, fdd: float = 2.0, n_det: int | None = None, det_pitch: float | None ...`
+
+2-D fan-beam X-ray transform, flat detector: ``μ (n, n) -> line integrals (V, n_det)``.
+
+  - `adjoint(self, sinogram: torch.Tensor) -> torch.Tensor` — Exact adjoint ``Aᵀ y`` of this discretization (autograd VJP; the operator is linear).
+  - `at_resolution(self, shape: Sequence[int]) -> FanBeamOperator`
+  - `calibration(self) -> dict[str, float]` — Current calibration values (natural units: length, radians, radians).
+  - `extra_repr(self) -> str`
+  - `fbp(self, sinogram: torch.Tensor, filter: str = 'ramp') -> torch.Tensor` — Filtered back-projection (:func:`fbp`) onto this operator's grid and geometry.
+  - `forward(self, fields: Fields, *, det_shift: Any = None, angle_offset: Any = None, det_tilt: Any = None) -> torch.Tensor` — Line integrals ``(*batch, V, n_det)`` of the field (in field units × length).
+  - `half_extent` (property)
+  - `magnification` (property)
+  - `n_samples` (property) — Samples per ray.
+  - `n_views` (property)
+  - `output_shape(self, shape: Sequence[int]) -> tuple[int, ...]`
+  - `pixel` (property) — Smaller grid spacing (the unit of ``step``).
+  - `radius` (property) — Radius of the circle circumscribing the grid (the sampled chord of every ray).
+
+### `def disc_projection(radius: float, value: float, n_det: int, det_pitch: float, fod: float, fdd: float, det_shift: float = 0.0) -> torch.Tensor`
+
+Exact line integrals ``(n_det,)`` of a centred uniform disc (same for every view): ``2 μ sqrt(R² − ρ²)`` with the ray's distance ``ρ = fod · |u| / sqrt(fdd² + u²)`` from the rotation axis (a known-answer test of the geometry).
+
+### `def fbp(sinogram: torch.Tensor, angles: torch.Tensor | Sequence[float], domain: Domain, fod: float, fdd: float, det_pitch: float, *, det_shift: float = 0.0, filter:...`
+
+Fan-beam filtered back-projection for a flat detector (Kak & Slaney 1988, §3.4.2).
+
+### `def ray_geometry(angles: torch.Tensor, n_det: int, det_pitch: float, fod: float, fdd: float, *, det_shift: Any = 0.0, angle_offset: Any = 0.0, det_tilt: Any = 0.0, rays_per_...`
+
+Sources and unit directions of every ray, relative to the rotation axis.
+
 ## `nefi.physics.magnetostatics`
 
 Magnetostatics of planar sources imaged on a parallel plane (NV / SQUID / Hall microscopy).

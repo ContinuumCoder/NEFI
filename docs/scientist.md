@@ -276,6 +276,113 @@ scientist-make-task`, `nefi scientist-bench` and `nefi scientist-report` drive i
 [design document](scientist/design.md#9-hidden-physics-benchmark) lists the tasks and
 conditions.
 
+## Real instrument data
+
+Benchmark tasks can also be recordings of a real instrument. Their data are what the camera or
+detector wrote, prepared only the way every user prepares them (a window, pixel binning, a
+subset of frames); their briefs describe the experiment as its owner would; and nothing is
+planted: whatever the instrument does beyond the brief (offsets and gains, losses, uneven
+illumination, blur) is there to be found. A real task is scored by the labels its dataset
+provides, since there is no pixel truth, and its rubric only records which mechanisms a model
+contains (`mechanisms_present`), never a verdict.
+
+Datasets are never downloaded by nefi. Put them under one directory and point `NEFI_DATA` at
+it:
+
+```bash
+export NEFI_DATA=/data/nefi            # e.g. $NEFI_DATA/pvc/irtpvc/Z_005.mat
+nefi scientist-make-task real_pvc_thermography --out tasks/pvc_plate
+nefi scientist-bench --tasks real_pvc_thermography --conditions literal,oracle --seeds 3 \
+    --out runs/bench_real
+```
+
+Real tasks are registered like the simulated ones but are not in the default grid
+(`nefi.scientist.bench.tasks.REAL_TASK_NAMES`; name them with `--tasks`). The report gives them
+their own table, where the `oracle` condition is the task's expert reference model.
+`tasks.data_root(...)` resolves paths under `NEFI_DATA` and `tasks.data_available(...)` checks
+for them.
+
+### Flash thermography of a PVC plate
+
+`real_pvc_thermography` (public name `flash_thermography_plate`) uses the PVC-Infrared dataset
+(Wei, Osman, Valeske and Maldague, *Applied Sciences* 13(5):2901, 2023, CC BY 4.0; Kaggle
+`ziangwei/irtpvc`): 19 pulsed-thermography recordings of 100 × 100 × 5 mm PVC plates with
+flat-bottom holes, 256 × 320 pixels, 1810 frames at 10 Hz in raw camera counts, each with a 2-D
+defect mask. nefi expects `$NEFI_DATA/pvc/irtpvc/Z_005.mat` (variables `imageArray`, `Fs`) and
+`Z_005_mask.png`.
+
+The task takes sequence Z_005 (ten holes, 2 to 15 mm across, whose surface contrast peaks
+between 3 and 21 s after the flash), an 86 × 86 mm window of the plate averaged into 32 × 32 data
+pixels, and 12 frames between 0 and 36 s after the first frame after the flash, roughly
+log-spaced. The values stay raw counts. The unknown is the diffusivity on a 32 × 32 × 16 grid in
+the unitless (Fourier-number) form of the
+[thermal-tomography instance](instances/thermal_tomography.md), and the brief hands over the
+heat solver and the conversion helpers (`PhysicalScales`).
+
+| known (in the brief) | not stated (the instrument's own physics) |
+|---|---|
+| plate size and thickness, frame rate, pixel scale (100 mm span 186 camera pixels), frame times, the handbook diffusivity of PVC, that values are raw counts, the solver call | the count offset (about 7800 counts, with a ±25-count camera pattern), the gain from temperature to counts, heat lost through the faces, the in-plane boundary of a cropped window, the ±8 % uneven flash and its timing, the camera blur |
+
+The expert model is NeFTY App. H through `pvc_overrides` (a convective Robin back face,
+zero-flux in-plane boundaries of the cropped window) with the instrument's smooth fields: raw
+counts = an offset surface + gain × a flash profile × the solver's front-face temperature, both
+surfaces quadratic in the in-plane coordinates and started at the cold image and the first
+frame of the recording. Over seeds 0–2 it reaches a 2-D IoU of 0.38 ± 0.07 (Dice 0.55, 8 or 9
+of the ten holes found, χ_holdout 3.3–3.7), the literal model 0 (χ_holdout ≈ 2700); without the
+two surfaces (App. H as published) the expert finds 3 holes. One experiment takes about twice
+as long as the simulated thermal task (3.5 minutes on a shared GPU). The score
+(`pvc_defects`) projects the recovered diffusivity to a 2-D
+defect footprint with the App. H.3 rule and compares it with the dataset's mask on the data
+grid: `iou_2d`, `dice_2d`, precision, recall and the number of the ten holes found. The rubric
+records an offset, a gain, a back-face loss, zero-flux in-plane boundaries, an uneven flash, a
+fitted flash timing or layer depth, and a blur. Another sequence is one call away:
+`tasks.pvc_bundle("Z_004", overrides={"crop": (40, 88, 160)})` (crop: first row, first column
+and side of the window in camera pixels).
+
+### X-ray micro-CT of a walnut and a lotus root
+
+`real_walnut_ct` (public name `microct_walnut`) and `real_lotus_ct` (`microct_lotus`) use two
+open FIPS datasets (CC BY 4.0) recorded with laboratory cone-beam micro-CT scanners: the walnut
+of Hämäläinen et al. 2015 ([arXiv:1502.04064](https://arxiv.org/abs/1502.04064)) and the lotus
+root of Bubba et al. 2016 ([arXiv:1609.07299](https://arxiv.org/abs/1609.07299)). The central
+detector row of each scan is a fan-beam measurement. nefi expects
+
+| file | variable | content |
+|---|---|---|
+| `$NEFI_DATA/fips/walnut/FullSizeSinograms.mat` | `sinogram120` | raw readings, 2296 detector pixels × 120 projections at 3° (uint16, no flat-field correction, no log) |
+| `$NEFI_DATA/fips/walnut/GroundTruthReconstruction.mat` | `FBP1200` | the dataset's filtered back-projection of a 1200-projection scan of the same slice |
+| `$NEFI_DATA/fips/lotus/sinogram.mat` | `sinogram` | 2240 pixels × 366 projections at 1°, log-transformed by the scanner software |
+
+The walnut task averages the readings in groups of 14 pixels (data 120 × 164, unknown 164 × 164
+pixels of 0.257 mm); the lotus task keeps every third projection and averages groups of 16
+pixels (data 120 × 140, unknown 128 × 128 pixels of 0.686 mm). Both briefs hand over
+`nefi.physics.fanbeam.FanBeamOperator` built for the nominal geometry: a differentiable
+fan-beam projector for a flat detector (every ray sampled each half pixel with bilinear
+interpolation, all views in one batched call; adjoint by autograd) with differentiable
+calibration values for a detector shift, an angle offset and a detector tilt, and a fan-beam
+filtered back-projection. On the walnut dataset's own sparse system matrix it agrees to a
+correlation of 0.99996 with the same scale and no shift.
+
+| known (in the brief) | not stated (the instrument's own physics) |
+|---|---|
+| focus-to-axis and focus-to-detector distances, detector pixels and binning, the angles, the tube voltage, the grid, the projector call; walnut: the file holds the detector readings; lotus: the projection data as exported | walnut: the transmission law and the open-beam level (2176–2224 counts, drifting 2 % over the scan), a dark level, the centre of rotation (the data want a detector shift of about +0.26 mm), beam hardening, the detector blur; lotus: the data are already log-transformed and sit on an air level of about 0.05, the centre of rotation (+0.31 mm), beam hardening |
+
+The walnut's reference is the dataset's FBP1200 averaged onto the task grid, its air level
+removed and scaled to 1/mm against the readings. The lotus record has none, so nefi
+reconstructs all 360 projections (`tasks.lotus_reference`: TV-regularized least squares on a
+twice finer grid at the calibrated detector shift, about 20 s on a GPU). Both are dense-scan
+linear reconstructions that keep the scanner's beam hardening: references, not truths.
+`ct_support` scores a reconstruction inside the object support after a non-negative
+least-squares gain (PSNR, SSIM, RMSE). The expert models (walnut: Beer–Lambert with the
+open-beam level of every projection read off its outer bins, a flat-field gradient, a dark
+level, quadratic beam hardening, a detector shift and a detector blur; lotus: line integrals
+with an air offset, quadratic beam hardening and a detector shift; both with a weak TV prior)
+reach 24.9 ± 0.3 dB and 31.5 ± 0.8 dB, against 6.5 and 27.9 dB for the literal models (seeds
+0–2, about 1–2 minutes per inversion on one GPU). The rubric records a transmission law, an
+open-beam level, an offset, a centre-of-rotation parameter, beam hardening and a blur. The
+noise level the runner estimates from these sinograms is several times the scatter of the
+open-beam bins, so a χ near 1 is not the noise floor here.
+
 ## Safety
 
 Model files run only in a separate process started by `nefi.scientist.sandbox.run`: the static
