@@ -137,16 +137,23 @@ no private or dunder attributes and no assignments into imported modules; `PARAM
 `NOISE`, `REPRESENTATION` and `BUDGET` are literal constants (defaults `{}`, `"nonnegative"`,
 `"auto"`, `"neural"` and the task budget); every parameter has finite bounds; the prior parses in
 nefi's [prior DSL](byop.md#the-prior-dsl); `forward(x, p)` is defined. Problems come back as a
-list with line numbers.
+list with line numbers. A session then runs the forward of a new file once before it registers
+it — the dry run, in the sandbox on the CPU (at most 120 s, no experiment used), with `PARAMS`
+at their initial values and the field constant at the start value of its `PRIOR` (1 for
+`nonnegative`, the midpoint of `bounded`, 0 for `unconstrained`) — and rejects a file whose
+module-level code or forward raises (with the traceback), whose output does not have the data's
+shape, holds NaN or infinite values, or does not depend differentiably on `x`: everything that
+would end an experiment at its setup. `--no-dry-run` (or `SessionConfig(dry_run=False)`) skips
+it.
 
 | constant | meaning |
 |---|---|
 | `PARAMS` | nuisance parameters estimated jointly with the field: `{"init", "min", "max", "log"}`, at most 12. Each is optimized through a sigmoid on its box (log space with `log: True`), so it never leaves the bracket; estimates are reported in natural units. |
 | `PRIOR` | what is known about the unknown, e.g. `"nonnegative + piecewise_constant"` |
-| `NOISE` | `"auto"` or `"gaussian"` (least squares, σ known or estimated, stopping at the noise floor RMSE ≤ σ; `"auto"` takes the noise model a task states), `"poisson"` (Poisson likelihood for counts, stopping once the mean Poisson deviance per fitted entry reaches 1), `"robust"` (Huber, no stop), a known σ, or signal-dependent noise as a dict of fixed numbers: `{"kind": "affine", "a": a, "b": b}` (σ = a + b·\|prediction\|) or `{"kind": "poisson_gaussian", "gain": g, "read": r}` (σ² = g·max(prediction, 0) + r²) — weighted least squares with σ per entry from the data, stopping at a mean (residual / σ)² of 1, and χ with σ of the prediction; the noise-floor stops wait until the annealing of the field has finished |
+| `NOISE` | `"auto"` or `"gaussian"` (least squares, σ known or estimated, stopping at the noise floor RMSE ≤ σ; `"auto"` takes the noise model a task states), `"poisson"` (Poisson likelihood for counts, stopping once the mean Poisson deviance per fitted entry reaches 1), `"robust"` (Huber, no stop), a known σ, or signal-dependent noise as a dict of fixed numbers: `{"kind": "affine", "a": a, "b": b}` (σ = a + b·\|prediction\|) or `{"kind": "poisson_gaussian", "gain": g, "read": r}` (σ² = g·max(prediction, 0) + r²) — weighted least squares with σ per entry from the data, stopping at a mean (residual / σ)² of 1, and χ with σ of the prediction (a dict also changes the balance between the data term and the prior, not only the weighting); the noise-floor stops wait until the annealing of the field has finished |
 | `REPRESENTATION` | `"neural"`, `"hash"`, `"grid"` or `"lowrank"` |
 | `BUDGET` | optional: `"quick"`, `"default"`, `"thorough"` or steps; it can only lower the task budget (omitted: the task budget) |
-| `WARM_START` | optional: `"v3"` starts the inversion from the stored solution of model v3 — every `PARAMS` entry of the same name at v3's estimate, and the field at v3's reconstruction when `REPRESENTATION` and `PRIOR` reproduce it — and continues without re-annealing, so a revision that adds a mechanism is compared on the same footing |
+| `WARM_START` | optional: `"v3"` starts the inversion from the stored solution of model v3 — every `PARAMS` entry of the same name at v3's estimate, and the field at v3's reconstruction when `REPRESENTATION` and `PRIOR` reproduce it — and continues without re-annealing, so a revision that adds a mechanism is compared on the same footing. A source that stopped at the noise floor keeps its field when the revision meets the floor at once, so such a revision starts from an earlier model or cold |
 
 Model files may also import the tested building blocks of `nefi.scientist.mechanisms`:
 `affine_response`, `bounded_polynomial`, `per_slice_drift`, `separable_gaussian_blur`,
@@ -170,7 +177,7 @@ Each experiment wraps `forward` and its parameters in
 | field | meaning |
 |---|---|
 | `chi_fit`, `chi_holdout` | RMSE / σ on the fitted and on the held-out entries. σ is known or estimated from all observed entries; with `NOISE = "poisson"` each entry uses σ = √prediction, with a signal-dependent `NOISE` dict its σ at the prediction. A single global σ overestimates χ when the noise grows with the signal. |
-| `sigma_data` | the noise level of the data themselves (known or estimated), the same for every model |
+| `sigma_data` | the noise level of the data themselves (known or estimated), the same for every model. The estimate can be inflated on structured data (projections, fringes, sharp edges), which ends every fit early at the noise-floor stop: read `noise.by_level` at its lowest level, or the scatter of a region where nothing is measured, and give that σ as `NOISE` |
 | `chi_by_slice` | with a hold-out of whole slices (projections, frames): χ of every held-out slice and of the fitted ones, so `chi_holdout` reads as the prediction of slices the fit never saw |
 | `residual.mean`, `std`, `skew`, `kurtosis`, `frac_beyond_3sigma` | moments of the residual `data − prediction` in units of σ (fitted entries) |
 | `residual.lag1_autocorr` | normalized lag-1 autocorrelation along each axis (≈ 0 when white) |
@@ -194,7 +201,12 @@ min and max of every slice of multi-frame data.
 Residual signatures the agent is taught to use: a smooth, low-frequency residual means a
 missing smooth effect (background, illumination); a residual correlated with the prediction, a
 gain or a nonlinearity; a residual concentrated at edges, blur or geometry; a constant bias, an
-offset; a residual magnitude growing with the signal, Poisson or other signal-dependent noise.
+offset; a residual magnitude growing with the signal, Poisson or other signal-dependent noise. A
+screen that fits a negative blur ("sharpening (negative blur) by …": the data are sharper than
+the prediction) together with a cartoon-like reconstruction points to a TV prior that is too
+strong — the default 0.01 can be far too strong for recorded data, so the agent scans the
+strength early — or, along a CT detector, to a projector footprint or binning sharper in the
+data than in the model.
 
 ## The loop
 
@@ -213,12 +225,13 @@ costs no experiment, so the agent ranks mechanisms before spending one (a screen
 not a model). `run_experiment(model_ids=[…])` runs up to three candidate models concurrently
 when the GPU has room, one experiment each. `polish_model` reruns the chosen model with a longer
 budget from several seeds; its best run becomes the model's evidence and the spread of the
-estimates their uncertainty. The system prompt carries a mechanism atlas: the standard
-non-idealities of CT scanners, cameras, thermography, holography and NV sensing with their
-residual signatures and the screening candidates that test them. The conversation is
-append-only — the system prompt and the tool definitions never change, assistant turns are kept
-verbatim — so prompt caching works across the whole investigation. The best model is kept
-whatever the agent finally chooses.
+estimates their uncertainty (a run that stops early returns to the best state it measured, and
+each run's stop reason is reported next to its steps). The system prompt carries a mechanism
+atlas: the standard non-idealities of CT scanners, cameras, thermography, holography and NV
+sensing with their residual signatures and the screening candidates that test them. The
+conversation is append-only — the system prompt and the tool definitions never change,
+assistant turns are kept verbatim — so prompt caching works across the whole investigation. The
+best model is kept whatever the agent finally chooses.
 
 | `ScientistConfig` | default | meaning |
 |---|---|---|
@@ -227,6 +240,7 @@ whatever the agent finally chooses.
 | `images` | `True` | send the figures to the model |
 | `evidence` | `"full"` | `"misfit_only"` hides the hold-out, residual structure, score and acceptance from the agent everywhere it can look (all still stored for the benchmark); the best model is then the one whose χ_fit is closest to 1 |
 | `experiment_timeout` | 900 | wall-clock limit of one experiment (s) |
+| `dry_run` | `True` | evaluate the forward of every new model file once in the sandbox before it is registered |
 | `effort` | `"high"` | effort level of the model |
 | `budget` | task budget | nefi budget of each experiment |
 | `max_tokens`, `max_wall_clock`, `max_turns` | unlimited / unlimited / `4·max_rounds + 12` | run budgets |
@@ -274,8 +288,12 @@ nefi scientist-session-finish runs/agent1 v2 --summary "…" --physics "…"
 cheat sheet the language model receives, plus the commands and the session's settings: the
 experiment time limit `--timeout`, the evidence mode `--evidence` and whether figures are on,
 `--no-images`). Every command prints JSON, is idempotent and can run over ssh; with
-`--evidence misfit_only` nothing it prints reveals the withheld evidence. The full protocol,
-ready to hand to your own agent, is in [External-agent protocol](scientist/agent_protocol.md).
+`--evidence misfit_only` nothing it prints reveals the withheld evidence. `session-propose`
+dry-runs the forward of a new file (`--no-dry-run` skips it, here or for the whole session at
+`session-init`). A polish can take more than ten minutes, so an agent whose shell tool has a
+foreground time limit runs it in the background, and scratch files that must live in a shared
+directory carry the run's name as a prefix. The full protocol, ready to hand to your own agent,
+is in [External-agent protocol](scientist/agent_protocol.md).
 
 ## Language-model backends
 

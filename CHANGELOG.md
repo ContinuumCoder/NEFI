@@ -34,6 +34,22 @@ All notable changes to this project are documented here. The format follows
   frame (`FlashPulse`, differentiable `time_offset=`), an in-plane `amplitude=` map and the
   front-face read-out `readout="surface"`; the thermal instance exposes them as config fields.
   The real PVC task's brief lists them, and its reference model uses them.
+- **`nefi.scientist` proposals are dry-run**: `Session.propose` evaluates the forward of a new
+  model file once in the sandbox (CPU, initial `PARAMS`, a constant field at the start level of
+  its `PRIOR`) and rejects a file whose forward raises, returns the wrong shape or non-finite
+  values, or does not depend on the field, without using an experiment (`--no-dry-run`,
+  `SessionConfig.dry_run`).
+
+### Changed
+- **Early stopping ends a stage in its best state**: with `early_stop_patience`, `Solver` and
+  `batch_invert` keep a copy of every optimized parameter at the lowest data loss measured once
+  annealed and restore it when the stage stops with `early_stop` (after, and instead of, the
+  EMA copy); `stage_results` record `best_step`, `best_data_loss` and `best_restored`. Before,
+  the last state was kept, which could be worse than the best by the whole patience window.
+- `nefi.scientist` screens report a fitted blur with a negative weight as "sharpening (negative
+  blur)" (`sigma_equivalent_px` < 0), and the protocol states the lessons of the first
+  real-data campaign (inflated σ estimates, TV strength, warm starts from the noise floor, the
+  data/prior balance of a `NOISE` dict, long polishes, shared scratch files).
 
 ## [0.2.1] - 2026-10-19
 

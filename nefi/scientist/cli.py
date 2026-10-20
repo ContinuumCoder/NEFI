@@ -271,9 +271,11 @@ def cmd_session_init(
     timeout: float | None = None,
     agent_model: str | None = None,
     no_images: bool = False,
+    no_dry_run: bool = False,
 ) -> int:
     """Start a session in ``out`` for the task in ``task_dir`` (public files only);
-    ``no_images`` records that figures are off (``PROTOCOL.md`` tells the agent so)."""
+    ``no_images`` records that figures are off (``PROTOCOL.md`` tells the agent so),
+    ``no_dry_run`` registers proposals after the static check only."""
     existed = (Path(out) / SESSION_FILE).is_file()
     cfg = SessionConfig(
         max_rounds=int(rounds or 6),
@@ -284,6 +286,7 @@ def cmd_session_init(
         device=device or "auto",
         budget=_str_or_int(budget),
         experiment_timeout=float(timeout or 900.0),
+        dry_run=not no_dry_run,
     )
     s = Session.create(task_dir, out, cfg, driver="external", agent_model=agent_model)
     _print_json(
@@ -310,15 +313,18 @@ def cmd_session_inspect(run_dir: str) -> int:
     return 0
 
 
-def cmd_session_propose(run_dir: str, model_file: str, note: str | None = None) -> int:
-    """Validate and register a model file; exit code 1 when it is rejected."""
+def cmd_session_propose(
+    run_dir: str, model_file: str, note: str | None = None, no_dry_run: bool = False
+) -> int:
+    """Validate and register a model file (statically, then by a dry run of its forward in the
+    sandbox unless ``no_dry_run``); exit code 1 when it is rejected."""
     s = Session.open(run_dir)
     path = Path(model_file)
     if not path.is_file():
         from ..errors import ConfigError
 
         raise ConfigError(f"model file {model_file} does not exist")
-    res = s.propose(path.read_text(), note=note)
+    res = s.propose(path.read_text(), note=note, dry_run=False if no_dry_run else None)
     d = res.to_dict()
     if res.ok and res.model_id:
         d["file"] = str(s.run_dir / s.state["models"][res.model_id]["file"])

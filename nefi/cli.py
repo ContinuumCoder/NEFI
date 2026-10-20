@@ -1084,6 +1084,14 @@ _S_TIMEOUT_RUN = Opt(
 )
 _S_NO_HOLDOUT = Opt("no_holdout", ("--no-holdout",), bool, False, "fit every observed entry", True)
 _S_AGENT = Opt("agent_model", ("--agent-model",), str, None, "name of the agent (in outcome.json)")
+_S_NO_DRY_RUN = Opt(
+    "no_dry_run",
+    ("--no-dry-run",),
+    bool,
+    False,
+    "register after the static check only: no dry run of the forward (one CPU evaluation)",
+    True,
+)
 
 SCIENTIST_COMMANDS: tuple[Command, ...] = (
     Command(
@@ -1203,6 +1211,7 @@ SCIENTIST_COMMANDS: tuple[Command, ...] = (
                 "figures are off for the agent (stated in PROTOCOL.md)",
                 True,
             ),
+            _S_NO_DRY_RUN,
         ),
     ),
     Command(
@@ -1219,6 +1228,7 @@ SCIENTIST_COMMANDS: tuple[Command, ...] = (
             _S_RUN,
             Opt("model_file", (), str, REQUIRED, "the model file (Python)"),
             Opt("note", ("--note",), str, None, "the hypothesis in one paragraph"),
+            _S_NO_DRY_RUN,
         ),
     ),
     Command(

@@ -507,6 +507,27 @@ def test_batched_problems_stop_and_fail_independently():
         nefi.batch_invert([_toy_problem(), bad], cur, device="cpu", max_bad_steps=1)
 
 
+def test_batched_and_sequential_early_stops_restore_the_same_best_state():
+    """A learning rate that jumps ×1000 after 15 steps makes the fit diverge: both solvers stop
+    early and return each problem to the best state it measured."""
+    stage = nefi.Stage(
+        "s", (32,), steps=80, lr=3e-3, lr_schedule="step", lr_step_size=15, lr_gamma=1000.0,
+        anneal=False,
+    )  # fmt: skip
+    cur = nefi.Curriculum([stage], early_stop_patience=5, early_stop_min_delta=0.0)
+    seq = [nefi.Solver(_toy_problem(seed=s), cur, device="cpu").run() for s in (0, 1)]
+    probs = [_toy_problem(seed=s) for s in (0, 1)]
+    bat = nefi.batch_invert(probs, cur, device="cpu", seeds=[0, 0])
+    for b, s in zip(bat, seq):
+        info_b, info_s = b.stage_results[0], s.stage_results[0]
+        best = min(range(len(s.history["data_loss"])), key=s.history["data_loss"].__getitem__)
+        assert info_s["stop"] == info_b["stop"] == "early_stop"
+        assert info_s["best_restored"] and info_b["best_restored"]
+        assert info_s["best_step"] == info_b["best_step"] == best < len(s.history["data_loss"]) - 1
+        assert info_s["best_data_loss"] == pytest.approx(info_b["best_data_loss"], rel=1e-4)
+        assert _rel(b.fields["x"], s.fields["x"]) < 1e-5
+
+
 def test_batch_invert_refuses_non_batchable_problems():
     from nefi.instances.thermal_tomography import ThermalTomography
 

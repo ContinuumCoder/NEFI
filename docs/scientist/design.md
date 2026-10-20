@@ -28,8 +28,9 @@ nefi/scientist/
   model_spec.py     # the contract for agent-written model files (validation, parsing, NuisanceForward,
                     #   restricted loading for the runner)
   sandbox.py        # static check + `python -m nefi.scientist.runner WORKDIR` in a limited process;
-                    #   the job contract (job.json, file names)
-  runner.py         # the experiment: builds the problem, inverts, writes evidence, recon and figures
+                    #   the job contract (job.json, file names); the dry run of a proposal
+  runner.py         # the experiment: builds the problem, inverts, writes evidence, recon and figures;
+                    #   a dry run evaluates the forward once instead
   evidence.py       # EvidencePacket, ResidualStats, score / acceptance / verdict, data statistics, figures
   screening.py      # residual screening: candidate corrections fitted to a stored residual (§13)
   mechanisms.py     # tested building blocks a model file may import (§13)
@@ -194,7 +195,26 @@ sandbox.run(model_source, task_dir, workdir, timeout=900.0, *, model_id="model",
 # SandboxResult: workdir, model_id, returncode, timed_out, seconds, evidence (dict), error,
 #   .ok, .packet (EvidencePacket with absolute figure/recon paths), .tail("stderr")
 # SandboxLimits(timeout, cpu_seconds=None -> timeout·threads + 60, file_size_mb=512, memory_mb=None)
+sandbox.dry_run(model_source, task_dir, workdir, timeout=DRY_RUN_TIMEOUT (120 s), *,
+                model_id="model", limits=None, python=None, env=None) -> DryRunResult
+# DryRunResult: ok, error (for the agent), seconds, timed_out, returncode,
+#   info (level, level_source; on success shape, complex, range, seconds of the forward, warnings)
 ```
+
+`sandbox.dry_run` is a proposal's check (§7a, §13 v2.1) through the same machinery: the static
+allow-list, then the runner with `job.json["dry_run"] = true` in its own process group, the
+minimal environment with no CUDA device visible, the CPU-time and file-size limits and the
+wall-clock timeout. `runner.dry_run_job` loads the file with restricted builtins and evaluates
+`forward(x, p)` once on the CPU (at most `runner.DRY_RUN_THREADS` = 4 threads) with every
+`PARAMS` entry at its initial value and `x` constant at `runner.start_level(PRIOR)`: the value
+the field of the prior's head starts at, where an experiment's setup first evaluates the forward
+before it fits the field's level (1 for `nonnegative`, `positive` and `sparse`, a stated
+`init`, the midpoint of `bounded` and `binary`, the offset 0 of `unconstrained`; 0 when the head
+gives none). It fails (`dry_run.json`: `ok`, `error`, the level) when the module-level code or
+the forward raises (the model-file lines of the traceback), when the output is not a tensor of
+the data's shape (complex outputs as stacked real and imaginary parts), holds NaN or infinite
+values (counted), or does not depend differentiably on `x` (no gradient reaches it); a
+non-finite gradient is a warning. It writes no evidence, recon, state or figures.
 
 `sandbox.run` checks the static allow-list first (an invalid file never starts a process), writes
 `model.py` and `job.json` into `workdir` and starts `python -m nefi.scientist.runner WORKDIR` in
@@ -390,6 +410,7 @@ class ScientistConfig:
     out: str = "runs/scientist"   # run directories out/<task>/<timestamp>/
     run_dir: str | None = None    # exact run directory
     memory_mb: float | None = None
+    dry_run: bool = True          # SessionConfig.dry_run (§7a)
 
 Scientist(task: Task | str | Path, backend: LLMBackend | None = None,
           config: ScientistConfig | None = None).run() -> Outcome
@@ -441,7 +462,8 @@ Session.create(task: Task | str | Path, run_dir, config: SessionConfig | dict | 
                driver="external", backend=None, meta=None, agent_model=None) -> Session  # idempotent
 Session.open(run_dir) -> Session
 session.inspect() -> dict                         # statistics (+ frames) + figures/data_*.png
-session.propose(source, note=None) -> ProposeResult        # ok, model_id, spec, errors, duplicate_of
+session.propose(source, note=None, *, dry_run=None) -> ProposeResult
+                                                  # ok, model_id, spec, errors, duplicate_of, dry_run
 session.experiment(model_id, timeout=None) -> ExperimentResult   # packet, cached; .view(mode);
                                                   # timeout can only lower experiment_timeout
 session.experiments(model_ids, timeout=None, *, parallel=True) -> list[ExperimentResult]
@@ -463,7 +485,23 @@ class SessionConfig:
     max_rounds: int = 6; evidence: str = "full"; images: bool = True; holdout: bool = True
     seed: int = 0; device: str = "auto"; budget: str | int | None = None
     experiment_timeout: float = 900.0; memory_mb: float | None = None
+    dry_run: bool = True          # dry-run the forward of every new model file at proposal
 ```
+
+`propose` checks the file statically and then, for a file that is new (not identical to a
+registered one) and whose `WARM_START` names a registered model, runs its dry run
+(`sandbox.dry_run`, §5) outside the session lock, in a scratch directory outside the run
+directory (`$TMPDIR/nefi-dry-run-<run name>-…`, removed afterwards), with the limit
+`min(DRY_RUN_TIMEOUT, experiment_timeout)` and the session's `memory_mb`. A failure rejects the
+proposal like a static error (`errors = ["dry run: …"]`, an invalid proposal that counts toward
+`max_validation_retries`); the dry run uses no experiment and adds no entry to `experiments`.
+`ProposeResult.dry_run` (`session.dry_run_view`: `ok`, `field_level`, `level_source`,
+`output_shape`, `output_range`, `forward_seconds` or `timed_out`, `seconds`) is printed, stored
+in the model's entry of `session.json` (`"off"` without a dry run) and in the rejected
+proposal's record, and the notebook names it; its warnings join the spec's. `dry_run=False`
+(`--no-dry-run`) skips it for one call, `SessionConfig.dry_run = False` (`session-init
+--no-dry-run`, `ScientistConfig.dry_run`) for the session; a `session.json` written before the
+setting existed re-opens with the default.
 
 Every step is idempotent (an identical file gets its existing id, a model runs once, finishing
 twice with the same arguments returns the same outcome), state is written atomically, mutating
@@ -653,9 +691,9 @@ nefi scientist-transfer RUN_DIR [--task NAME|DIR] [--out DIR] [--per-scan a,b|al
 
 nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S]
                             [--evidence full|misfit_only] [--device D] [--no-holdout] [--timeout S]
-                            [--agent-model NAME] [--no-images]
+                            [--agent-model NAME] [--no-images] [--no-dry-run]
 nefi scientist-session-inspect RUN_DIR
-nefi scientist-session-propose RUN_DIR MODEL_FILE [--note "hypothesis"]
+nefi scientist-session-propose RUN_DIR MODEL_FILE [--note "hypothesis"] [--no-dry-run]
 nefi scientist-session-experiment RUN_DIR v1 [v2 v3] [--parallel] [--timeout S]
 nefi scientist-session-screen RUN_DIR v1 [--candidates blur,slices,...]
 nefi scientist-session-polish RUN_DIR v3 [--budget thorough] [--restarts 2] [--timeout S]
@@ -691,6 +729,8 @@ every polish run failed) or 2 (refused).
 They print only what the session's evidence mode shows (`Outcome.summary()` follows it).
 `session-init --timeout` sets the wall-clock limit of every experiment and `--no-images` records
 that figures are off; the `--timeout` of `session-experiment` can only lower the limit.
+`--no-dry-run` of `session-init` turns the proposal's dry run off for the session, that of
+`session-propose` for one file (exit code 1 for a file the dry run rejects).
 
 ## 11. Safety and reproducibility
 
@@ -745,7 +785,15 @@ each, refused as a whole, cached on repeat, the GPU fallback of `parallel_plan`)
 with a list, screening and polishing through the commands and the API, the loop's polish after
 convergence, a misfit-only session (no screen, nothing withheld printed), and warm starts through
 the real runner (the restored field continues from the source's loss; a different
-representation restores only the parameters) with their refusals. Benchmark runs are not tests.
+representation restores only the parameters) with their refusals, and v2.1: the dry run at
+proposal (forwards that return NaN, ±inf, the wrong shape, raise or detach the field are
+rejected with the reason, a valid one is accepted, no experiment or scratch directory is left,
+`--no-dry-run`, a session without dry runs, an older `session.json`), the start level of the
+prior heads, the polish rows' stop reasons with a restored best state, and the sharpening
+wording of a negative blur. `tests/test_core_solver.py` checks that an early stop ends in the
+state with the lowest measured data loss (a kick to the parameters after a good fit) and
+`tests/test_performance.py` that the batched solver restores the same state as the sequential
+one. Benchmark runs are not tests.
 
 ## 13. Workflow v2: finding forward models beyond the hand-built ones
 
@@ -885,3 +933,50 @@ command, logged in the notebook and the transcript like the others):
   instrument facts on the raw recordings: the walnut scanner's open-beam drift and steps in both
   scans, the first frames after the flash in all PVC sequences and whether a scatter kernel
   improves the lotus prediction of the unused projections.
+
+### v2.1: fixes from the first real-data campaign
+
+The first campaign on the recorded tasks (§9a) exposed four gaps; v2.1 closes them within the
+same contract.
+
+- **Early stops end in the best state** (`nefi/solve/solver.py`, `nefi/solve/batched.py`). A
+  warm-started polish run (annealing off, so the patience of the `thorough` budget counts from
+  its first step; learning rate × 0.3 after a 50-step warm-up) stopped with `early_stop` after
+  801 steps at χ_holdout 1.44, worse than the stored state it started from (1.14): the solver
+  kept the last state after the EMA copy, and the first full-size steps had shaken the
+  converged field. With `early_stop_patience` both solvers now copy every optimized parameter
+  (the field's and the operator's trainable ones) at the lowest data loss measured once
+  annealed — before that step's update, so it is exactly the state whose loss was recorded —
+  and restore it when the stage ends with `early_stop`, after (and instead of) the EMA copy;
+  buffers are not part of the copy. Stage info: `best_step`, `best_data_loss`,
+  `best_restored`; a restart's final data loss is the restored one. The runner adds
+  `run.decisions["early_stop"]` (`runner.best_state_note`, shown in the agent view), and every
+  run of a polish has its `stop` (stage stop reasons, "(best state restored)") next to its
+  steps, in the summary and the notebook table.
+- **Proposals are dry-run** (§5, §7a). An agent lost an experiment to a forward that
+  produced non-finite values (an exp that underflowed, then −ln 0) because `propose` only
+  checked the source. `Session.propose` now runs the forward of every new file once in the
+  sandbox (CPU, `PARAMS` at their initial values, the field constant at the start level of
+  its `PRIOR`, ≤ 120 s) and rejects it with the reason: an exception with its traceback, the
+  wrong output shape, NaN or infinite values, an output that does not depend on `x`. No
+  experiment is used or recorded. Escape hatch: `--no-dry-run` (`session-propose`,
+  `session-init`), `SessionConfig.dry_run`, `ScientistConfig.dry_run`. The protocol states
+  what is checked.
+- **Sharpening is named** (`screening.py`, `prompts.ATLAS`). A `blur` / `blur_last` fit with
+  a negative weight read "σ 0.5 px × −2.75 (an added PSF of ≈ 0 px)", which hid that the data
+  are sharper than the prediction. It now reads "sharpening (negative blur) by ≈ s px: … an
+  unsharp mask — the data are sharper than the prediction" (`sigma_equivalent_px` = −σ·√|α|,
+  `sharpening: true`), and the CT atlas has a row for excess sharpness along the detector
+  (projector footprint, binning, export processing: an unsharp mask along the detector or
+  sub-ray averaging over the bin).
+- **The campaign's lessons in the protocol** (`prompts.py`, `agent_protocol.md`,
+  `scientist.md`): an inflated σ estimate of structured data (8.7 against 3.7 in the air
+  region of a sinogram) — read `noise.by_level` at its lowest level or a flat region and give
+  that σ as `NOISE`; the default TV strength was far too strong on the recordings (weakening
+  or removing it took χ_holdout from 1.64 to 1.17 on one of them), and a screen that asks for
+  sharpening together with a cartoon-like reconstruction is the signature — scan the TV
+  strength early; a warm start from a model that stopped at the noise floor keeps its field,
+  so start such a revision from an earlier model; a `NOISE` dict changes the balance between
+  the data term and the prior, not only the weighting; and, for external agents, a polish can
+  take more than ten minutes (run it in the background when the shell tool has a foreground
+  limit) and scratch files in a shared directory carry the run's name as a prefix.

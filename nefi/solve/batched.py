@@ -15,7 +15,8 @@ and reduces the losses *per problem*:
 * Adam / AdamW run element-wise with per-problem step counts, learning-rate multipliers and state
   (the arithmetic of ``torch.optim.Adam(W)``), gradient clipping uses per-problem norms, and the
   NaN guard, EMA, early stopping and the discrepancy principle act per problem (a stopped problem
-  is frozen until the stage ends).
+  is frozen until the stage ends; an early stop returns that problem to the best state it
+  measured, as :meth:`Solver._run_stage <nefi.solve.solver.Solver._run_stage>` does).
 
 Hence every problem follows its sequential trajectory up to float rounding (batched vs single
 matrix products; ``tests/test_performance.py`` checks batched == sequential to 1e-5 on toy1d and
@@ -52,7 +53,7 @@ from ..utils.device import resolve_device, synchronize
 from ..utils.seed import seed_everything
 from .curriculum import Curriculum, Stage
 from .result import Result
-from .solver import RESERVED_HISTORY_KEYS, Solver
+from .solver import RESERVED_HISTORY_KEYS, Solver, final_data_loss
 
 log = logging.getLogger("nefi")
 
@@ -502,6 +503,11 @@ class _BatchRun:
         active = [b not in self.failed for b in range(B)]
         bad_steps, lr_mult = [0] * B, [1.0] * B
         best_data, since_best = [math.inf] * B, [0] * B
+        # each problem's best measured state (rows of best_flat), restored on its early stop
+        keep_best = bool(cur.early_stop_patience)
+        best_loss: list[float] = [math.inf] * B
+        best_step: list[int | None] = [None] * B
+        best_flat: list[torch.Tensor] | None = None
         last_comps: list[dict[str, float]] = [{} for _ in range(B)]
         steps_run, stop_reason = [0] * B, ["completed"] * B
         for b in self.failed:
@@ -556,6 +562,19 @@ class _BatchRun:
                         stop_reason[b] = "failed"
             if not any(update):
                 continue
+            annealed = progress >= 1.0
+            dls = [losses[b].data_loss(comps[b]) if update[b] else math.nan for b in range(B)]
+            better = [
+                keep_best and annealed and update[b] and dls[b] < best_loss[b] for b in range(B)
+            ]
+            if any(better):  # the parameters these losses were evaluated at: before the update
+                if best_flat is None:
+                    best_flat = [f.detach().clone() for f in flats]
+                else:
+                    self._masked_copy(best_flat, flats, better)
+                for b in range(B):
+                    if better[b]:
+                        best_loss[b], best_step[b] = dls[b], step
             if oc.grad_clip:
                 self._clip(flats, oc.grad_clip)
             opt.step([lr_mult[b] * lr_base for b in range(B)], update)
@@ -565,14 +584,13 @@ class _BatchRun:
                 self._ema_update(ema, flats, oc.ema, update)
 
             # ---- bookkeeping and per-problem stopping ---------------------------------------
-            annealed = progress >= 1.0
             for b in range(B):
                 if not update[b]:
                     continue
                 bad_steps[b] = 0
                 steps_run[b] += 1
                 last_progress[b] = progress
-                data_loss = losses[b].data_loss(comps[b])
+                data_loss = dls[b]
                 h = self.history[b]
                 h["step"].append(step)
                 h["global_step"].append(self.global_step[b])
@@ -605,10 +623,16 @@ class _BatchRun:
                 self.stop_all = True
                 break
 
+        restored = [
+            best_flat is not None and stop_reason[b] == "early_stop" and best_step[b] is not None
+            for b in range(B)
+        ]
         with torch.no_grad():
             if ema is not None:
                 for f, e in zip(flats, ema):
                     f.copy_(e)
+            if any(restored):  # after (and instead of) the EMA copy, as the sequential solver
+                self._masked_copy(flats, best_flat, restored)  # type: ignore[arg-type]
             synchronize(dev)
             self._write_back(all_params())
         seconds = time.perf_counter() - t_stage
@@ -627,6 +651,9 @@ class _BatchRun:
                     "stop": stop_reason[b],
                     "lr_mult": lr_mult[b],
                     "final_progress": float(final_progress),
+                    "best_step": best_step[b],
+                    "best_data_loss": None if best_step[b] is None else float(best_loss[b]),
+                    "best_restored": restored[b],
                     "loss_mode": mode,
                 }
             )
@@ -666,8 +693,7 @@ class _BatchRun:
                     e.copy_(torch.where(keep, new, e))
 
     def final_data_loss(self, b: int) -> float:
-        h = self.history[b].get("data_loss")
-        return float(h[-1]) if h else math.inf
+        return final_data_loss(self.history[b], self.stage_results[b])
 
 
 def batch_invert(

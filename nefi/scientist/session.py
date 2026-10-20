@@ -62,6 +62,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -72,6 +73,7 @@ from typing import Any
 from ..errors import ConfigError, NefiError
 from . import prompts
 from .evidence import (
+    BEST_STATE_DECISION,
     EVIDENCE_MODES,
     IMPROVEMENT_STOP,
     EvidencePacket,
@@ -84,7 +86,8 @@ from .llm import Usage
 from .model_spec import ModelSpec, check_source, noise_label
 from .notebook import Notebook, Transcript, markdown_table, now_iso
 from .runner import OPTIONS_FILE, STATE_FILE
-from .sandbox import SandboxLimits
+from .sandbox import DRY_RUN_TIMEOUT, DryRunResult, SandboxLimits
+from .sandbox import dry_run as sandbox_dry_run
 from .sandbox import run as sandbox_run
 from .task import PUBLIC_FILES, Task, copy_public
 
@@ -148,6 +151,8 @@ class SessionConfig:
         budget: replaces the task's nefi budget of each experiment.
         experiment_timeout: wall-clock limit of one experiment (s).
         memory_mb: address-space limit of an experiment on CPU (``None``: no limit).
+        dry_run: before a new model file is registered, evaluate its forward once in the
+            sandbox (:meth:`Session.propose`); ``False`` registers after the static check only.
     """
 
     max_rounds: int = 6
@@ -159,6 +164,7 @@ class SessionConfig:
     budget: str | int | None = None
     experiment_timeout: float = 900.0
     memory_mb: float | None = None
+    dry_run: bool = True
 
     def __post_init__(self) -> None:
         if self.evidence not in EVIDENCE_MODES:
@@ -187,6 +193,8 @@ class ProposeResult:
     spec: ModelSpec | None = None
     errors: list[str] = field(default_factory=list)
     duplicate_of: str | None = None
+    #: what the dry run found (:func:`dry_run_view`); ``None`` when none ran
+    dry_run: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
@@ -197,7 +205,31 @@ class ProposeResult:
                 d["note"] = f"identical to {self.duplicate_of}; no new model was registered"
         else:
             d["errors"] = list(self.errors)
+        if self.dry_run is not None:
+            d["dry_run"] = dict(self.dry_run)
         return d
+
+
+def dry_run_view(res: DryRunResult) -> dict[str, Any]:
+    """The dry run of a proposal as the agent and the records see it: whether it passed, the
+    constant field it used, and the output's shape and range with the time of the forward
+    (or the problem it found)."""
+    info = res.info
+    out: dict[str, Any] = {"ok": res.ok}
+    if info.get("level") is not None:
+        out["field_level"] = _num(info["level"])
+        out["level_source"] = info.get("level_source")
+    if res.ok:
+        out["output_shape"] = info.get("shape")
+        rng = info.get("range") or []
+        out["output_range"] = [_num(v) for v in rng]
+        out["forward_seconds"] = info.get("seconds")
+        if info.get("warnings"):
+            out["warnings"] = list(info["warnings"])
+    else:
+        out["timed_out"] = res.timed_out
+    out["seconds"] = round(float(res.seconds), 2)
+    return out
 
 
 @dataclass
@@ -530,6 +562,17 @@ def _fmt(v: Any) -> str:
     return "–" if x is None else f"{x:.4g}"
 
 
+def _stop_text(p: EvidencePacket) -> str | None:
+    """The stop reasons of a run's stages (``"completed, early_stop"``), noting when an early
+    stop returned to the best state it measured (``run.decisions["early_stop"]``)."""
+    if p.run is None or not p.run.stop:
+        return None
+    text = ", ".join(str(s) for s in p.run.stop)
+    if p.run.decisions.get(BEST_STATE_DECISION):
+        text += " (best state restored)"
+    return text
+
+
 def _write_json(path: Path, obj: Any) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -798,7 +841,8 @@ class Session:
                     f"{run_dir} already holds a session of agent {known!r}; choose a new run "
                     "directory"
                 )
-            if s.state["config"] != cfg.to_dict():
+            # settings added later (dry_run) take their defaults in an older session.json
+            if SessionConfig.from_dict(s.state["config"]).to_dict() != cfg.to_dict():
                 raise SessionError(
                     f"{run_dir} already holds a session for {public.name!r} with other settings "
                     f"({s.state['config']}); choose a new run directory"
@@ -847,6 +891,7 @@ class Session:
                 budget=cfg.budget,
                 images=cfg.images,
                 timeout=cfg.experiment_timeout,
+                dry_run=cfg.dry_run,
             )
         )
         s._log_start(public)
@@ -1040,13 +1085,42 @@ class Session:
                 self._log_inspect(result)
         return result
 
-    def propose(self, source: str, note: str | None = None) -> ProposeResult:
-        """Validate ``source`` and register it as the next model ``v{k}`` (idempotent)."""
+    def propose(
+        self, source: str, note: str | None = None, *, dry_run: bool | None = None
+    ) -> ProposeResult:
+        """Validate ``source`` and register it as the next model ``v{k}`` (idempotent).
+
+        The file is checked statically first. A new file then runs once in the sandbox — the
+        dry run (:func:`nefi.scientist.sandbox.dry_run`: ``PARAMS`` at their initial values, a
+        constant field at the start level of its ``PRIOR``, on the CPU, within
+        :data:`~nefi.scientist.sandbox.DRY_RUN_TIMEOUT` or the experiment limit if lower) — and
+        is rejected when the file fails to load, ``forward`` raises, or its output is not a
+        finite tensor of the data's shape that depends differentiably on the field: everything
+        that would end an experiment at its setup. The dry run uses no experiment, writes no
+        experiment record and runs outside the session lock; a rejection counts as an invalid
+        proposal. ``dry_run=False`` (``--no-dry-run``) skips it for this call, ``None`` follows
+        :attr:`SessionConfig.dry_run`.
+        """
+        spec, errors = check_source(source)
+        wanted = self.config.dry_run if dry_run is None else bool(dry_run)
+        with self._locked():
+            if self.closed:
+                raise SessionError("the session is closed; start a new one to propose models")
+            if self._mark_command("propose"):
+                self._save()
+            models = self.state["models"]
+            fresh = (
+                spec is not None
+                and not errors
+                and not any(m["sha256"] == spec.sha256 for m in models.values())
+                and (not spec.warm_start or spec.warm_start in models)
+            )
+            next_id = f"v{len(models) + 1}"
+        dry = self._dry_run(source, next_id) if wanted and fresh else None
         with self._locked():
             if self.closed:
                 raise SessionError("the session is closed; start a new one to propose models")
             self._mark_command("propose")  # saved by every path below
-            spec, errors = check_source(source)
             if spec is not None and spec.warm_start and spec.warm_start not in self.state["models"]:
                 known = ", ".join(self.model_ids()) or "none yet"
                 errors = [
@@ -1054,24 +1128,37 @@ class Session:
                     f"{known}); start from a model that was proposed and run"
                 ]
                 spec = None
+            if not errors and dry is not None and not dry.ok:
+                errors = [f"dry run: {dry.error}"]
+                spec = None
+            view = None if dry is None else dry_run_view(dry)
             if errors or spec is None:
                 sha = hashlib.sha256(str(source).encode()).hexdigest()
                 self.state["consecutive_invalid"] = self.consecutive_invalid + 1
                 seen = any(p["sha256"] == sha for p in self.state["invalid_proposals"])
-                self.state["invalid_proposals"].append(
-                    {"sha256": sha, "errors": errors, "time": now_iso()}
-                )
+                record: dict[str, Any] = {"sha256": sha, "errors": errors, "time": now_iso()}
+                if view is not None:
+                    record["dry_run"] = view
+                self.state["invalid_proposals"].append(record)
                 self._save()
-                self.transcript.log("propose", ok=False, sha256=sha, errors=errors)
+                self.transcript.log(
+                    "propose",
+                    ok=False,
+                    sha256=sha,
+                    errors=errors,
+                    **({"dry_run": view} if view is not None else {}),
+                )
                 if not seen:
                     self._log_invalid(sha, errors, str(source), note)
-                return ProposeResult(ok=False, errors=errors)
+                return ProposeResult(ok=False, errors=errors, dry_run=view)
             self.state["consecutive_invalid"] = 0
             for mid, m in self.state["models"].items():
                 if m["sha256"] == spec.sha256:
                     spec.model_id = mid
                     self._save()
                     return ProposeResult(ok=True, model_id=mid, spec=spec, duplicate_of=mid)
+            if view is not None:
+                spec.warnings.extend(f"dry run: {w}" for w in view.get("warnings", []))
             mid = f"v{len(self.state['models']) + 1}"
             spec.model_id = mid
             rel = f"models/{mid}.py"
@@ -1083,12 +1170,31 @@ class Session:
                 "note": (note or "").strip() or None,
                 "proposed": now_iso(),
                 **{k: v for k, v in spec.summary().items() if k not in ("model_id", "hypothesis")},
+                "dry_run": view if view is not None else "off",
             }
             self.state["models"][mid] = entry
             self._save()
             self.transcript.log("propose", ok=True, model_id=mid, model=entry, source=source)
-            self._log_model(mid, spec, note)
-            return ProposeResult(ok=True, model_id=mid, spec=spec)
+            self._log_model(mid, spec, note, view)
+            return ProposeResult(ok=True, model_id=mid, spec=spec, dry_run=view)
+
+    def _dry_run(self, source: str, model_id: str) -> DryRunResult:
+        """One forward evaluation of ``source`` in the sandbox (a scratch directory outside the
+        run directory, removed afterwards); see :meth:`propose`."""
+        cfg = self.config
+        limit = min(DRY_RUN_TIMEOUT, float(cfg.experiment_timeout))
+        work = Path(tempfile.mkdtemp(prefix=f"nefi-dry-run-{self.run_dir.name}-"))
+        try:
+            return sandbox_dry_run(
+                source,
+                self.task_dir,
+                work,
+                timeout=limit,
+                model_id=model_id,
+                limits=SandboxLimits(memory_mb=cfg.memory_mb),
+            )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def experiment(self, model_id: str, timeout: float | None = None) -> ExperimentResult:
         """Run ``model_id`` in the sandbox and store its evidence (idempotent: a model runs
@@ -1585,6 +1691,7 @@ class Session:
                     accepted=p.accepted,
                     params={k: _num(v) for k, v in p.params.items()},
                     steps=None if p.run is None else p.run.steps,
+                    stop=_stop_text(p),
                 )
             else:
                 row["error"] = (p.verdict or "failed")[:200]
@@ -1908,7 +2015,9 @@ class Session:
             nb.image(rel, name)
         self.transcript.log("inspect", result=r)
 
-    def _log_model(self, mid: str, spec: ModelSpec, note: str | None) -> None:
+    def _log_model(
+        self, mid: str, spec: ModelSpec, note: str | None, dry: Mapping[str, Any] | None = None
+    ) -> None:
         nb = self.notebook
         nb.heading(f"Hypothesis {mid}")
         if note and note.strip():
@@ -1922,6 +2031,14 @@ class Session:
         }
         if spec.warm_start:
             items["warm start"] = f"from the stored solution of {spec.warm_start}"
+        if dry is not None and dry.get("ok"):
+            lo, hi = (list(dry.get("output_range") or []) + [None, None])[:2]
+            items["dry run"] = (
+                f"forward evaluated once at x = {_fmt(dry.get('field_level'))}: output "
+                f"{tuple(dry.get('output_shape') or ())}, range {_fmt(lo)} … {_fmt(hi)}"
+            )
+        elif dry is None:
+            items["dry run"] = "off"
         nb.bullets(items)
         if spec.params:
             nb.table([{"parameter": k, **p.to_dict()} for k, p in spec.params.items()])
@@ -2014,7 +2131,7 @@ class Session:
             }
         )
         cols = ["seed", "ok", "chi_fit"] + (["chi_holdout", "score"] if mode == "full" else [])
-        nb.table(view["runs"], [*cols, "params"])
+        nb.table(view["runs"], [*cols, "steps", "stop", "params"])
         mean, std = view.get("params_mean") or {}, view.get("params_std") or {}
         if mean:
             nb.bullets(

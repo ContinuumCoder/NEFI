@@ -270,7 +270,10 @@ class OptimConfig:
 class Curriculum:
     stages: list[Stage]
     optim: OptimConfig = OptimConfig()
-    early_stop_patience: int | None = None    # on data loss plateau
+    early_stop_patience: int | None = None    # on data loss plateau; the stage then returns to the best state it
+                                              #   measured (every optimized parameter, copied before the update of
+                                              #   the step whose loss was lowest; replaces the EMA copy;
+                                              #   stage_results[i]["best_step"], ["best_restored"])
     discrepancy_tau: float | None = None      # Morozov: stop when data RMSE <= tau * noise_std (needs Measurement.noise_std)
     restarts: int = 1                         # multi-restart, keep best data loss (mitigates centered-collapse trapping)
     time_budget_s: float | None = None

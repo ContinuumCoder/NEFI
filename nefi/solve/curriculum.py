@@ -82,7 +82,9 @@ class OptimConfig:
 class Curriculum:
     stages: list[Stage] = field(default_factory=lambda: [Stage()])
     optim: OptimConfig = field(default_factory=OptimConfig)
-    early_stop_patience: int | None = None  # steps without data-loss improvement (per stage)
+    #: steps without data-loss improvement (per stage, once annealed); the stage then ends in the
+    #: best state it measured (``stage_results[i]["best_step"]``)
+    early_stop_patience: int | None = None
     early_stop_min_delta: float = 1e-6
     discrepancy_tau: float | None = None  # Morozov: stop stage when RMSE <= tau * noise_std
     restarts: int = 1  # multi-restart; best final data loss wins

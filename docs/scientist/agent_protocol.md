@@ -15,9 +15,9 @@ way.
 
 | step | command | exit codes |
 |---|---|---|
-| start | `nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S] [--evidence full\|misfit_only] [--no-images] [--timeout S] [--agent-model NAME]` | 0, 2 |
+| start | `nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S] [--evidence full\|misfit_only] [--no-images] [--timeout S] [--agent-model NAME] [--no-dry-run]` | 0, 2 |
 | inspect | `nefi scientist-session-inspect RUN_DIR` | 0 |
-| propose | `nefi scientist-session-propose RUN_DIR MODEL_FILE --note "hypothesis in one paragraph"` | 0, 1 rejected, 2 |
+| propose | `nefi scientist-session-propose RUN_DIR MODEL_FILE --note "hypothesis in one paragraph" [--no-dry-run]` | 0, 1 rejected, 2 |
 | experiment | `nefi scientist-session-experiment RUN_DIR v{k} [v{l} v{m}] [--parallel] [--timeout S]` | 0, 1 a model failed, 2 |
 | screen | `nefi scientist-session-screen RUN_DIR v{k} [--candidates blur,slices,…]` (full evidence only) | 0, 2 |
 | polish | `nefi scientist-session-polish RUN_DIR v{k} [--budget thorough] [--restarts 2] [--timeout S] [--sequential]` | 0, 1 every run failed, 2 |
@@ -68,11 +68,22 @@ the brief shows — and `try`/`except` is allowed. The tested building blocks of
 mechanism to `v3` can declare `WARM_START = "v3"`: it then starts from v3's stored solution (its
 field, when the file's `REPRESENTATION` and `PRIOR` reproduce it, and the `PARAMS` of the same
 name) and continues without re-annealing, so the comparison tests the mechanism rather than a
-new optimization path.
+new optimization path. A source that stopped at the noise floor (`run.stop` ends in
+`discrepancy`) is a poor start: its field is kept as it is whenever the revision meets the
+floor at once, so the revision cannot move it — warm start from an earlier model that stopped
+above the floor, or start cold.
 
-**3 · Propose.** `scientist-session-propose RUN_DIR drafts/m1.py --note "…"` validates the file
-without executing it and registers it as the next `v{k}` (a copy goes to `models/`). On exit
-code 1 the printed `errors` list the problems with line numbers; fix the draft and propose again.
+**3 · Propose.** `scientist-session-propose RUN_DIR drafts/m1.py --note "…"` checks the file
+statically, then runs its forward once in the sandbox — the dry run, on the CPU, at most 120 s,
+no experiment used: `PARAMS` at their `init` values and the field constant at the start value of
+its `PRIOR` (1 for `nonnegative`, `positive` and `sparse`, a stated `init`, the midpoint of
+`bounded` or `binary`, 0 for `unconstrained`) — and registers it as the next `v{k}` (a copy goes
+to `models/`). On exit code 1 the printed `errors` list the problems with line numbers, or what
+the dry run found: the traceback of an exception in the module-level code or in `forward`, an
+output that does not have the data's shape, NaN or infinite values (an exp that underflows to 0
+followed by a log gives −ln 0 = inf: write −ln(exp(−a)) as a, or clamp the argument), or an
+output that does not depend differentiably on `x`; fix the draft and propose again.
+`--no-dry-run` skips the dry run, for a forward that is fast enough only on the GPU.
 
 **4 · Experiment.** `scientist-session-experiment RUN_DIR v{k}` inverts the data with the model
 in a sandbox (held-out entries never enter the fit) and prints the evidence packet with the
@@ -121,7 +132,12 @@ so the spread of their estimates measures how much they depend on the optimizati
 counts as one experiment and prints the best run's evidence with `polish`: every run, the mean,
 standard deviation, minimum and maximum of each nuisance estimate, and the evidence before
 polishing. From then on the best run is the model's evidence — `compare`, the status lines and
-`finish` use it. Quote the estimates with their spread in `--physics`.
+`finish` use it. Quote the estimates with their spread in `--physics`. Each run's `stop` says
+how it ended; a run that stopped early (`early_stop`, the patience of the `thorough` budget)
+returns to the best state it measured. A polish can take more than ten minutes: when your shell
+tool has a foreground time limit, run it in the background with its output redirected to a file
+in `RUN_DIR/drafts/`, and read that file when the command has ended (other session commands
+wait while it runs).
 
 **8 · Finish.** `scientist-session-finish RUN_DIR v{k} --summary "…" --physics "…"` closes the
 session and writes `outcome.json`. `--summary`: what was tested and what the evidence showed;
@@ -143,7 +159,8 @@ session and writes `outcome.json`. `--summary`: what was tested and what the evi
 
 `scientist-session-propose`: on success `model_id`, `hypothesis` (the docstring), `params`,
 `prior`, `noise`, `representation`, `budget`, `n_params`, `warnings`, `file`; on rejection
-`errors`.
+`errors`; with the dry run also `dry_run` (`ok`, `field_level` and `level_source`: the constant
+field, `output_shape`, `output_range`, `forward_seconds`, or `timed_out`; `seconds`).
 
 `scientist-session-experiment` (the evidence packet):
 
@@ -158,7 +175,7 @@ session and writes `outcome.json`. `--summary`: what was tested and what the evi
 | `residual` | `mean`, `std`, `skew`, `kurtosis`, `frac_beyond_3sigma`, `lag1_autocorr`, `low_freq_fraction` / `low_freq_white` / `low_freq_excess`, `corr_with_prediction`, `variance_trend`, `edge_ratio`, `by_prediction`, `structure_score` |
 | `score`, `accepted` | selection score and acceptance |
 | `params`, `params_at_bound`, `param_sensitivity`, `n_params` | nuisance estimates (natural units); the ones within 5 % of a bracket edge, measured in the parameter's own coordinate (log space for `log: true`); the relative misfit change for a relative ±10 % change with the field fixed (not meaningful for parameters near zero); count |
-| `field`, `run` | reconstruction statistics; steps, stop reasons (`discrepancy`: the noise floor, RMSE ≤ σ, a mean Poisson deviance ≤ 1 or a mean (residual / σ)² ≤ 1 per fitted entry), time, device, data-loss curve, nefi's decisions |
+| `field`, `run` | reconstruction statistics; steps, stop reasons (`discrepancy`: the noise floor, RMSE ≤ σ, a mean Poisson deviance ≤ 1 or a mean (residual / σ)² ≤ 1 per fitted entry; `early_stop`: no lower data loss within the patience, and the stage returned to the best state it measured, which `decisions.early_stop` names), time, device, data-loss curve, nefi's decisions |
 | `figures`, `status` | `panel`, `residual_spectrum`, `fit_curve` (paths); experiments used and the best model so far with the rule that chose it |
 
 Figures for data with more than two axes show up to three rows, the first, middle and last
@@ -194,7 +211,7 @@ wall-clock time of the call) and `status`.
 | `poly2`, `poly3` | a response polynomial; coefficients for `affine_response(bounded_polynomial(y, poly, order, scale), gain, offset)` |
 | `slices_axis{a}` | a gain and an offset per slice along axis `a` (per projection, frame, row, detector bin); slices without signal get an offset only, held-out slices interpolated values |
 | `drift_poly`, `drift_fourier` | gain and offset drifting along the slice axis (Legendre degree 3, or cos/sin orders 1–2); coefficients in the basis of `per_slice_drift` |
-| `blur`, `blur_last` | `α·(G_σ ∗ prediction − prediction)` over the image axes, or along the last axis, for σ = 0.5 … 3 px; `sigma_equivalent_px` = σ·√α |
+| `blur`, `blur_last` | `α·(G_σ ∗ prediction − prediction)` over the image axes, or along the last axis, for σ = 0.5 … 3 px; `sigma_equivalent_px` = σ·√α. A negative α is sharpening, an unsharp mask (`sharpening: true`, `sigma_equivalent_px` = −σ·√\|α\|, "sharpening (negative blur) by …"): the data are sharper than the prediction |
 | `scatter` | `amplitude·(G_w ∗ prediction)` with w = 1/16, 1/8, 1/4 of the image |
 | `offset_surface`, `gain_surface` | an additive, or multiplicative, degree-2 surface over the image axes |
 | `shift`, `shift_drift` | a sub-pixel shift along each image axis (first order; positive moves the prediction towards higher indices), constant or drifting with the slice index |
@@ -206,7 +223,8 @@ wall-clock time of the call) and `status`.
 
 The best run's packet (as for an experiment) plus `polish`: `budget`, `budget_steps`,
 `restarts`, `seeds`, `warm_start_first_run`, `runs` (seed, `ok`, `chi_fit`, `chi_holdout`,
-`score`, `accepted`, `params`, `steps`, `seconds`), `n_ok`, `best_seed` and the `rule` that chose
+`score`, `accepted`, `params`, `steps`, `stop` — the stop reasons of its stages, "(best state
+restored)" after an early stop — `seconds`), `n_ok`, `best_seed` and the `rule` that chose
 it, `params_mean`, `params_std` (the uncertainty), `params_min`, `params_max`,
 `chi_holdout_mean` / `chi_holdout_std`, `before` (the model's evidence before polishing) and
 `parallel` (how many runs ran at a time, and why). With `--evidence misfit_only` the hold-out
@@ -252,6 +270,12 @@ that are ties: prefer the simpler model. The padding of a convolution or propaga
 the hypothesis, and prior strengths are relative numbers, e.g. `piecewise_constant(tv=0.03)` is
 three times the default.
 
+The default TV strength (0.01) can be far too strong for recorded data. When the screen asks for
+sharpening (a negative blur) and the reconstruction looks cartoon-like (flat patches, lost
+texture), the prior is smoothing away what the data resolve: scan the TV strength early —
+weaker (`piecewise_constant(tv=0.003)`, `tv=0.001`) and none — in one parallel call, before
+adding instrument mechanisms.
+
 ## Noise models
 
 `NOISE = "auto"` (or `"gaussian"`) weights every entry by one σ: known, or estimated from the
@@ -272,6 +296,19 @@ evidence's `sigma` with `sigma_data`, the data's own estimate. When the task sta
 model of its instrument, `PROTOCOL.md` says so and `NOISE = "auto"` uses it. The benchmark scores
 every model's prediction of the held-out entries with the same data-derived σ, so declaring a
 larger σ lowers the χ you see but not the score.
+
+A `NOISE` dict changes the balance between the data term and the prior, not only the weighting
+of the entries: the same `PRIOR` regularizes differently under it, so judge a revision that
+changes `NOISE` like one that changes the prior strength, and rescan the strength when the
+reconstruction changes character.
+
+nefi's σ estimate (`sigma_data`) can be inflated on structured data — projections, fringes,
+sharp edges — and the noise-floor stop then ends every fit early. When `sigma_data` looks large
+against `noise.by_level` at its lowest level, or against the scatter of a region where nothing
+is measured (the air around a CT object), give that number as `NOISE` (a float σ): the fit then
+runs down to the real noise. χ in the evidence stays relative to `sigma_data`, the same for
+every model, so χ_fit then falls below 1 by the ratio of the two; compare models by
+`chi_holdout` and `chi_by_slice`.
 
 ## Mechanism blocks
 
@@ -312,6 +349,7 @@ X-ray CT (projections × detector bins):
 | afterglow, detector lag | the residual follows the previous projection | `lag` | a fraction of the previous projection |
 | detector pixel gain or offset (rings) | stripes at fixed detector bins | `slices_axis1` | a per-bin gain or offset |
 | focal spot and detector blur | edge dipoles along the detector | `blur_last` | `separable_gaussian_blur` along the detector |
+| excess sharpness along the detector (projector footprint, binning, export processing) | the screen's `blur_last` candidate fits a NEGATIVE blur; residual hatching along the traces | `blur_last` | an unsharp mask along the detector (`separable_gaussian_blur` with a negative weight) or sub-ray averaging over the bin |
 | attenuation outside the object | predicted structure where the rays miss the object | `support_radius`, `support_rows`, `support_hull` | `support_mask` |
 
 Optical and fluorescence cameras:
@@ -363,8 +401,12 @@ the figures, and keep a mechanism only when it improves the held-out prediction.
 
 ## Integrity rules
 
-- Work only inside `RUN_DIR`; keep drafts in `RUN_DIR/drafts/`.
-- Never read files outside it, and never look for or open `hidden.*` files of the task.
+- Work only inside `RUN_DIR`; keep drafts and any other scratch files (notes, analysis scripts
+  and their outputs) in `RUN_DIR/drafts/`. A file that has to live in a shared directory (a
+  common `/tmp`) starts with the run's name (`<run name>_…`), so parallel sessions never read
+  or overwrite each other's files.
+- Never read files outside it (other than your own scratch files named so), and never look for
+  or open `hidden.*` files of the task.
 - Never edit nefi, the runner or the session's records (`session.json`, `transcript.jsonl`,
   `evidence/`, `experiments/`, `screens/`, `outcome.json`): evidence comes only from
   `scientist-session-experiment`, `-screen` and `-polish`.

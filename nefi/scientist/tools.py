@@ -39,10 +39,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "propose_model",
         "description": (
             "Submit a complete forward-model file (Python source following the model-file "
-            "contract of the system prompt). It is checked without being executed; on success "
-            "it is registered under a new id (v1, v2, …) that run_experiment takes. On failure "
-            "the problems are listed with line numbers: fix them and submit again. Submitting an "
-            "identical file returns its existing id."
+            "contract of the system prompt). It is checked statically, then its forward runs "
+            "once in the sandbox (a dry run on the CPU: PARAMS at their init values, the field "
+            "constant at the start value of PRIOR; no experiment is used). On success it is "
+            "registered under a new id (v1, v2, …) that run_experiment takes. On failure the "
+            "problems are listed (line numbers, or the dry run's traceback, wrong shape or "
+            "non-finite output): fix them and submit again. Submitting an identical file "
+            "returns its existing id."
         ),
         "input_schema": {
             "type": "object",

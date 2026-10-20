@@ -20,7 +20,9 @@ The sandbox (:func:`nefi.scientist.sandbox.run`) starts this module in a fresh p
    ``NOISE = "auto"``, for ``NOISE = "poisson"`` :class:`PoissonDiscrepancyStop` (mean
    Poisson deviance per fitted entry ``≤ τ²``) and for a signal-dependent model
    :class:`WeightedDiscrepancyStop` (mean ``(residual / σ)²`` per fitted entry ``≤ τ²``), all
-   with ``τ = 1``;
+   with ``τ = 1``. An early stop (the patience of the ``"thorough"`` budget) returns the stage
+   to the best state it measured, and ``run.decisions["early_stop"]`` says so
+   (:func:`best_state_note`);
 4. writes ``evidence.json`` (:class:`~nefi.scientist.evidence.EvidencePacket`; χ with the σ of
    the final prediction under the model's noise, and with a whole-slice hold-out the χ of every
    slice), ``recon.npz`` (field, prediction, data, residual, masks, σ) and the figures
@@ -44,6 +46,12 @@ floor is kept unchanged — the solver's stop would otherwise follow one optimiz
 
 It always exits 0: any exception is written to ``evidence.json["error"]`` with a short traceback
 of the model-file frames, so the agent can fix its model.
+
+A job with ``dry_run`` set (:func:`nefi.scientist.sandbox.dry_run`, a proposal's check before it
+is registered) does no experiment: :func:`dry_run_job` loads the model file and evaluates its
+forward once on the CPU, ``PARAMS`` at their initial values and the field constant at the start
+level of its ``PRIOR`` (:func:`start_level`), and ``dry_run.json`` says whether the output is a
+finite tensor of the data's shape that depends differentiably on the field.
 """
 
 from __future__ import annotations
@@ -62,6 +70,7 @@ import torch
 
 from ..solve.callbacks import Callback
 from .evidence import (
+    BEST_STATE_DECISION,
     EvidencePacket,
     RunStats,
     compute_evidence,
@@ -73,7 +82,7 @@ from .evidence import (
     sigma_map,
 )
 from .model_spec import ModelSpec, NuisanceForward, load_module, noise_label, validate
-from .sandbox import EVIDENCE_FILE, FIGURE_FILES, JOB_FILE, RECON_FILE, Job
+from .sandbox import DRY_RUN_FILE, EVIDENCE_FILE, FIGURE_FILES, JOB_FILE, RECON_FILE, Job
 from .task import Task
 
 log = logging.getLogger("nefi.scientist")
@@ -92,6 +101,8 @@ WARM_LR_FACTOR = 0.3
 WARM_WARMUP_STEPS = 50
 #: a restored field must reproduce the stored one to this relative difference
 WARM_FIELD_TOL = 0.02
+#: CPU threads of a dry run (one forward evaluation next to running experiments)
+DRY_RUN_THREADS = 4
 
 
 def data_sigma(task: Task) -> tuple[float, str, bool, str]:
@@ -376,6 +387,20 @@ def stopped_at_once(result: Any) -> bool:
     return str(last.get("stop")) == "discrepancy" and int(last.get("steps", 0)) <= 1
 
 
+def best_state_note(stage: dict[str, Any]) -> str:
+    """What an early stop did, for ``run.decisions["early_stop"]``: the solver returned the stage
+    to the best state it measured (``stage_results[i]["best_step"]``, ``"best_restored"``)."""
+    step, loss = stage.get("best_step"), stage.get("best_data_loss")
+    value = "" if loss is None else f", data loss {float(loss):.4g}"
+    head = f"stage {stage.get('name')}: early stop after {stage.get('steps')} steps; "
+    if step == 0:
+        return (
+            head + "no step lowered the data loss below that of the state the stage started "
+            f"from (step 0{value}), which was restored"
+        )
+    return head + f"the best state it measured (step {step}{value}) was restored"
+
+
 def short_traceback(exc: BaseException, limit: int = 2500) -> str:
     """The exception chain with the frames that belong to the model file (``model_*.py``)."""
     chain: list[BaseException] = []
@@ -388,7 +413,9 @@ def short_traceback(exc: BaseException, limit: int = 2500) -> str:
         fs = [
             f
             for f in traceback.extract_tb(c.__traceback__)
+            # the model files (model_v3.py, …), not nefi's own model_spec.py
             if Path(f.filename).name.startswith("model_")
+            and Path(f.filename).name != "model_spec.py"
         ]
         if fs:
             frames = fs
@@ -405,6 +432,160 @@ def short_traceback(exc: BaseException, limit: int = 2500) -> str:
             lines.append(msg)
     text = "\n".join(lines)
     return text if len(text) <= limit else text[: limit - 20] + "\n… (truncated)"
+
+
+class DryRunError(Exception):
+    """A problem a dry run found; the message is written for the agent, ``info`` holds the
+    field level the forward was evaluated at."""
+
+    def __init__(self, message: str, **info: Any) -> None:
+        super().__init__(message)
+        self.info = info
+
+
+def start_level(prior: str, ndim: int | None = None) -> tuple[float, str]:
+    """The constant field value of a dry run, and where it comes from.
+
+    It is the value the field of ``prior``'s head starts at — where an experiment's setup
+    first evaluates the forward (nefi's own check of shape and finiteness), before the field's
+    level is fitted to the data: 1 for ``nonnegative``, ``positive`` and ``sparse`` (their level
+    is fitted later), the ``init`` a prior states, the midpoint of ``bounded`` and ``binary``,
+    the offset (0) of ``unconstrained``; 0 when the head gives no start value.
+
+    Example::
+
+        start_level("nonnegative + piecewise_constant")   # (1.0, "the start value of PRIOR …")
+        start_level("bounded(lo=0.003, hi=0.25)")          # (0.1265, …)
+    """
+    try:
+        from nefi.priors import combine
+
+        head = combine(prior, ndim=ndim).base_head()
+        n = int(getattr(head, "n_in", 1))
+        bias = head.init_bias()
+        raw = torch.tensor([float(b) for b in bias] if bias else [0.0] * n).view(1, n)
+        with torch.no_grad():
+            value = float(head(raw, {}, 1.0).reshape(-1)[0])
+    except Exception:  # noqa: BLE001 - an exotic head: no known start value
+        return 0.0, "zeros: the start value of the PRIOR's head is not known"
+    if not math.isfinite(value):
+        return 0.0, "zeros: the start value of the PRIOR's head is not finite"
+    return value, f"the start value of PRIOR {prior!r}"
+
+
+def dry_run_job(workdir: Path, job: Job) -> dict[str, Any]:
+    """A proposal's dry run (``job.dry_run``): load the model file and evaluate ``forward(x, p)``
+    once on the CPU, with every ``PARAMS`` entry at its initial value and ``x`` constant at
+    :func:`start_level` of the file's ``PRIOR``.
+
+    Raises :class:`DryRunError` when loading the file or the forward raises (with the model-file
+    lines of the traceback), when the output is not a tensor of the data's shape (complex
+    outputs count as stacked real and imaginary parts, as in an experiment), when it holds NaN
+    or infinite values, or when it does not depend differentiably on ``x`` — each of which would
+    end an experiment at its setup. Returns the level, the output's shape and range, the time of
+    the forward evaluation and warnings (a non-finite gradient).
+    """
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.set_num_threads(max(1, min(DRY_RUN_THREADS, torch.get_num_threads())))
+    task = Task.load(job.task_dir, hidden=False)
+    source = (workdir / job.model_file).read_text()
+    spec = validate(source, model_id=job.model_id)
+    level, origin = start_level(spec.prior, len(task.shape))
+    info: dict[str, Any] = {"level": level, "level_source": origin}
+    try:
+        module = load_module(source, filename=f"model_{job.model_id}.py", check=False)
+    except Exception as e:  # noqa: BLE001 - reported to the agent
+        raise DryRunError(
+            "loading the model file failed (its module-level code raised):\n" + short_traceback(e),
+            **info,
+        ) from e
+    fwd = module.__dict__.get("forward")
+    if not callable(fwd):
+        raise DryRunError("the model file does not define a callable forward(x, p)", **info)
+    nuisance = NuisanceForward(fwd, spec.params)
+    where = f"at a constant field x = {level:.4g} ({origin}) with PARAMS at their init values"
+    # not a leaf, like the field an experiment passes: the gradient is taken w.r.t. x0
+    x0 = torch.full(tuple(task.shape), float(level), dtype=torch.float32, requires_grad=True)
+    x = x0.clone()
+    t0 = time.perf_counter()
+    try:
+        y = nuisance(x)
+    except Exception as e:  # noqa: BLE001 - reported to the agent
+        raise DryRunError(
+            f"forward(x, p) raised an exception {where}:\n{short_traceback(e)}", **info
+        ) from e
+    seconds = time.perf_counter() - t0
+    if not torch.is_tensor(y):
+        raise DryRunError(
+            f"forward(x, p) returned {type(y).__name__} {where}; it must return a torch tensor "
+            "with the data's shape (torch operations end to end, no .numpy() or .item())",
+            **info,
+        )
+    data = task.data.y
+    y_r = _real(y)
+    if tuple(y_r.shape) != tuple(_real(data).shape):
+        kind = " (complex)" if y.is_complex() else ""
+        msg = (
+            f"forward(x, p) returned shape {tuple(y.shape)}{kind} but the data have shape "
+            f"{tuple(data.shape)}{' (complex)' if data.is_complex() else ''}"
+        )
+        if y.is_complex() and not data.is_complex():
+            msg += "; the data are real: return the measured real quantity (an intensity |u|²)"
+        elif data.is_complex() and not y.is_complex():
+            msg += "; the data are complex: return a complex tensor of the data's shape"
+        else:
+            msg += (
+                "; return exactly the measured quantity with the data's shape (the field x has "
+                f"the task's unknown shape {tuple(task.shape)})"
+            )
+        raise DryRunError(msg, **info)
+    finite = torch.isfinite(y_r)
+    if not bool(finite.all()):
+        n_nan, n_inf = int(torch.isnan(y_r).sum()), int(torch.isinf(y_r).sum())
+        raise DryRunError(
+            f"forward(x, p) returned non-finite values ({n_nan} NaN and {n_inf} infinite of "
+            f"{y_r.numel()} entries) {where}, so an experiment would stop at its setup. Guard "
+            "the operations that leave their domain at such values: an exp that underflows to "
+            "0 followed by a log (−ln 0 = inf; take −ln(exp(−a)) as a, or clamp the argument "
+            "of the log), a division by a vanishing denominator, a sqrt or log of a negative "
+            "number, an overflowing exp or power",
+            **info,
+        )
+    grad = None
+    if y_r.requires_grad:
+        g = torch.Generator().manual_seed(0)
+        weights = torch.randn(tuple(y_r.shape), generator=g).to(y_r.dtype)
+        try:
+            (grad,) = torch.autograd.grad((y_r * weights).sum(), x0, allow_unused=True)
+        except Exception as e:  # noqa: BLE001 - every optimizer step needs this gradient
+            raise DryRunError(
+                f"the gradient of forward(x, p) with respect to x failed {where}:\n"
+                f"{short_traceback(e)}",
+                **info,
+            ) from e
+    if grad is None:
+        raise DryRunError(
+            f"the output of forward(x, p) does not depend differentiably on x {where}: use "
+            "torch operations end to end on x (no .detach(), .numpy(), .item(), torch.no_grad() "
+            "or in-place writes into it), or nefi cannot fit the field",
+            **info,
+        )
+    warnings = []
+    if not bool(torch.isfinite(grad).all()):
+        warnings.append(
+            f"the gradient of the forward with respect to x is not finite everywhere {where} "
+            "(a sqrt, abs, pow or log at 0?); the fit may stall"
+        )
+    with torch.no_grad():
+        lo, hi = float(y_r.min()), float(y_r.max())
+    return {
+        **info,
+        "shape": list(y.shape),
+        "complex": bool(y.is_complex()),
+        "range": [lo, hi],
+        "seconds": round(seconds, 4),
+        "warnings": warnings,
+    }
 
 
 def _apply_limits(limits: dict[str, Any]) -> None:
@@ -585,6 +766,9 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         result.raw_fields = dict(result.fields)
         result.pred = pred_t.detach().cpu()
         auto["init"] += "; it met the noise floor at once and is kept unchanged"
+    restored = [s for s in result.stage_results if s.get("best_restored")]
+    if restored:  # an early stop returned to the best state it measured (not the last one)
+        auto[BEST_STATE_DECISION] = "; ".join(best_state_note(s) for s in restored)
 
     # ---- evidence ---------------------------------------------------------------------------
     x = result.fields[task.field_name].detach().cpu()
@@ -778,9 +962,23 @@ def _figures(
     return out
 
 
+def _dry_run_main(workdir: Path, job: Job) -> int:
+    """The dry run of a proposal: writes ``WORKDIR/dry_run.json`` (``ok``, ``error``, info)."""
+    try:
+        out: dict[str, Any] = {"ok": True, **dry_run_job(workdir, job)}
+    except DryRunError as e:
+        out = {"ok": False, "error": str(e), **e.info}
+    except BaseException as e:  # noqa: BLE001 - every failure is reported to the agent
+        out = {"ok": False, "error": short_traceback(e)}
+    log.info("dry run of %s: %s", job.model_id, "ok" if out["ok"] else out["error"][:200])
+    (workdir / DRY_RUN_FILE).write_text(json.dumps(out, default=str))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point: ``python -m nefi.scientist.runner WORKDIR``; always returns 0 after writing
-    ``WORKDIR/evidence.json`` (2 only when WORKDIR itself is unusable)."""
+    ``WORKDIR/evidence.json`` (``dry_run.json`` for a dry run; 2 only when WORKDIR itself is
+    unusable)."""
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1:
         sys.stderr.write("usage: python -m nefi.scientist.runner WORKDIR\n")
@@ -793,6 +991,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     _apply_limits(job.limits)
+    if job.dry_run:
+        return _dry_run_main(workdir, job)
     t0 = time.perf_counter()
     try:
         packet = run_job(workdir, job)

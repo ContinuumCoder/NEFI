@@ -72,6 +72,40 @@ def test_solver_restarts_early_stop_and_lbfgs():
     assert res3.stage_results[0]["stop"] == "time_budget"
 
 
+def test_early_stop_restores_the_best_state():
+    """An early stop ends the stage in the state with the lowest data loss it measured, not in
+    its last one (a kick to the parameters makes every later step worse)."""
+    from nefi.solve import Callback
+
+    class Kick(Callback):
+        def on_step(self, solver, state):
+            if state.step == 30:  # after this step's update: step 31 measures the kicked state
+                with torch.no_grad():
+                    for prm in solver.stage_params:
+                        prm.add_(0.5 * torch.randn_like(prm))
+
+    problem, gt, meas = make_problem(n=32, seed=0, hidden=16, depth=2, n_octaves=3)
+    stage = Stage(shape=(32,), steps=300, lr=3e-3, lr_schedule="constant", anneal=False)
+    cur = Curriculum([stage], early_stop_patience=8, early_stop_min_delta=0.0)
+    res = nefi.invert(problem, cur, device="cpu", callbacks=[Kick()])
+    info = res.stage_results[0]
+    losses = res.history["data_loss"]
+    best = int(torch.tensor(losses).argmin())
+    assert info["stop"] == "early_stop" and info["best_restored"]
+    assert info["best_step"] == res.history["step"][best] and best < len(losses) - 1
+    assert info["best_data_loss"] == pytest.approx(losses[best])
+    _, comps = problem.loss((32,))
+    final = problem.losses.data_loss(comps)
+    assert final == pytest.approx(losses[best], rel=1e-4) and final < losses[-1]
+    # without patience the stage runs to its end and keeps its last state
+    problem2, _, _ = make_problem(n=32, seed=0, hidden=16, depth=2, n_octaves=3)
+    stage2 = Stage(shape=(32,), steps=40, lr=3e-3, lr_schedule="constant", anneal=False)
+    res2 = nefi.invert(problem2, Curriculum([stage2]), device="cpu")
+    info2 = res2.stage_results[0]
+    assert info2["stop"] == "completed" and info2["best_step"] is None
+    assert not info2["best_restored"]
+
+
 def test_discrepancy_stopping():
     problem, gt, meas = make_problem(n=32, seed=0, hidden=16, depth=2, n_octaves=3, noise_std=0.05)
     assert meas.noise_std is not None and meas.noise_std > 0

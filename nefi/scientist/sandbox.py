@@ -20,10 +20,20 @@ runtime guards and process limits are layered — a defence in depth for code wr
 language model, not a jail for adversarial code: run campaigns under an account without access
 to secrets.
 
+:func:`dry_run` uses the same machinery for a proposal's check before it is registered: the
+runner loads the file and evaluates its forward once — ``PARAMS`` at their initial values, a
+constant field at the start level of the file's ``PRIOR``
+(:func:`nefi.scientist.runner.start_level`), on the CPU (no CUDA device visible), within
+:data:`DRY_RUN_TIMEOUT` — and reports a failure to load, an exception in ``forward``, an output
+that is not a tensor of the data's shape, non-finite values, or an output that does not depend
+differentiably on the field (``dry_run.json``).
+
 Example::
 
     res = sandbox.run(EXAMPLE_SOURCE, "tasks/camera_blur", "runs/x/experiments/v1", timeout=600)
     res.packet.chi_holdout, res.packet.figures["panel"]
+    check = sandbox.dry_run(EXAMPLE_SOURCE, "tasks/camera_blur", "/tmp/dry")
+    check.ok, check.error, check.info["shape"]
 """
 
 from __future__ import annotations
@@ -45,6 +55,10 @@ JOB_FILE = "job.json"
 MODEL_FILE = "model.py"
 EVIDENCE_FILE = "evidence.json"
 RECON_FILE = "recon.npz"
+#: what the runner writes for a dry run (:func:`dry_run`)
+DRY_RUN_FILE = "dry_run.json"
+#: wall-clock limit of a proposal's dry run (s)
+DRY_RUN_TIMEOUT = 120.0
 #: figures written by the runner (name -> file in the experiment directory)
 FIGURE_FILES: dict[str, str] = {
     "panel": "panel.png",
@@ -77,6 +91,7 @@ class Job:
     budget: str | int | None = None  # replaces the task budget when given
     figures: bool = True
     limits: dict[str, Any] = field(default_factory=dict)  # cpu_seconds, file_size_mb, memory_mb
+    dry_run: bool = False  # one forward evaluation instead of an experiment (dry_run.json)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -162,6 +177,30 @@ class SandboxResult:
         if p.recon:
             p.recon = str((self.workdir / p.recon).resolve())
         return p
+
+
+@dataclass
+class DryRunResult:
+    """Outcome of :func:`dry_run`.
+
+    Attributes:
+        ok: the model file loaded and its forward returned finite values of the data's shape
+            that depend differentiably on the field.
+        error: the problem found, written for the agent (``None`` when ok).
+        seconds: wall-clock duration of the process.
+        timed_out: the wall-clock limit was hit.
+        returncode: exit code of the runner (``None`` when it never started).
+        info: what the runner reported: ``level`` and ``level_source`` (the constant field),
+            and on success ``shape``, ``range`` (min, max of the output; real and imaginary
+            parts for complex output), ``seconds`` (the forward evaluation) and ``warnings``.
+    """
+
+    ok: bool
+    error: str | None = None
+    seconds: float = 0.0
+    timed_out: bool = False
+    returncode: int | None = None
+    info: dict[str, Any] = field(default_factory=dict)
 
 
 def _nefi_root() -> str:
@@ -270,26 +309,7 @@ def run(
         },
     )
     (workdir / JOB_FILE).write_text(json.dumps(job.to_dict(), indent=1))
-    cmd = [python or sys.executable, "-m", "nefi.scientist.runner", str(workdir)]
-    t0 = time.perf_counter()
-    timed_out = False
-    with open(workdir / STDOUT_FILE, "wb") as out, open(workdir / STDERR_FILE, "wb") as err:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(workdir),
-            env=sandbox_env(workdir, device, env),
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            start_new_session=True,
-        )
-        try:
-            rc: int | None = proc.wait(timeout=lim.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_group(proc)
-            rc = proc.wait()
-    seconds = time.perf_counter() - t0
+    rc, timed_out, seconds = _spawn(workdir, sandbox_env(workdir, device, env), lim.timeout, python)
     evidence = None
     if (workdir / EVIDENCE_FILE).is_file():
         try:
@@ -303,23 +323,7 @@ def run(
         )
         return _failure(workdir, model_id, msg, returncode=rc, timed_out=True, seconds=seconds)
     if evidence is None:
-        how = f"exit code {rc}"
-        if rc is not None and rc < 0:
-            try:
-                name = signal.Signals(-rc).name
-            except ValueError:
-                name = str(-rc)
-            hint = {
-                "SIGXCPU": " (CPU-time limit)",
-                "SIGXFSZ": " (output size limit)",
-                "SIGKILL": " (killed; often the memory limit)",
-                "SIGSEGV": " (crashed)",
-            }.get(name, "")
-            how = f"signal {name}{hint}"
-        tail = _tail(workdir / STDERR_FILE)
-        msg = f"the runner stopped without writing evidence ({how})" + (
-            f"; last lines of stderr:\n{tail}" if tail else ""
-        )
+        msg = _death_message("the runner stopped without writing evidence", rc, workdir)
         return _failure(workdir, model_id, msg, returncode=rc, timed_out=False, seconds=seconds)
     return SandboxResult(
         workdir=workdir,
@@ -330,6 +334,138 @@ def run(
         evidence=evidence,
         error=None if evidence.get("ok") else evidence.get("error"),
     )
+
+
+def dry_run(
+    model_source: str,
+    task_dir: str | Path,
+    workdir: str | Path,
+    timeout: float = DRY_RUN_TIMEOUT,
+    *,
+    model_id: str = "model",
+    limits: SandboxLimits | None = None,
+    python: str | None = None,
+    env: dict[str, str] | None = None,
+) -> DryRunResult:
+    """Load ``model_source`` and evaluate its forward once, in a limited process on the CPU.
+
+    The same layers as :func:`run`: the static allow-list first (an invalid file never starts
+    a process), then ``python -m nefi.scientist.runner WORKDIR`` with a ``job.json`` that asks
+    for a dry run, in its own process group with the minimal environment (no CUDA device
+    visible), the CPU-time and file-size limits and the wall-clock ``timeout``. The runner
+    (:func:`nefi.scientist.runner.dry_run_job`) evaluates ``forward(x, p)`` with every
+    ``PARAMS`` entry at its initial value and ``x`` constant at the start level of the file's
+    ``PRIOR`` and writes ``dry_run.json``. No experiment directory, evidence or state is
+    written; ``workdir`` holds only the job, the model file and the logs.
+
+    Args:
+        model_source: the model file.
+        task_dir: task directory; only its public files are read (the data's shape).
+        workdir: scratch directory of the dry run (created; earlier outputs are replaced).
+        timeout: wall-clock limit in seconds.
+        model_id: the id tracebacks show (``model_<id>.py``).
+        limits: further process limits (:class:`SandboxLimits`; ``memory_mb`` applies, as on
+            the CPU it always may).
+        python: interpreter (default: the current one).
+        env: extra environment variables for the runner.
+
+    Returns:
+        A :class:`DryRunResult`.
+    """
+    workdir = Path(workdir).resolve()
+    lim = SandboxLimits(**{**(limits.__dict__ if limits else {}), "timeout": float(timeout)})
+    _, errors = check_source(model_source, model_id=model_id)
+    if errors:
+        return DryRunResult(False, "invalid model file:\n" + "\n".join(f"- {e}" for e in errors))
+    workdir.mkdir(parents=True, exist_ok=True)
+    for name in (DRY_RUN_FILE, STDOUT_FILE, STDERR_FILE):
+        (workdir / name).unlink(missing_ok=True)
+    (workdir / MODEL_FILE).write_text(model_source)
+    job = Job(
+        model_id=model_id,
+        task_dir=str(Path(task_dir).resolve()),
+        model_file=MODEL_FILE,
+        device="cpu",
+        holdout=False,
+        figures=False,
+        dry_run=True,
+        limits={
+            "cpu_seconds": lim.resolved_cpu_seconds(),
+            "file_size_mb": lim.file_size_mb,
+            "memory_mb": lim.memory_mb,
+        },
+    )
+    (workdir / JOB_FILE).write_text(json.dumps(job.to_dict(), indent=1))
+    run_env = sandbox_env(workdir, "cpu", {"CUDA_VISIBLE_DEVICES": "", **(env or {})})
+    rc, timed_out, seconds = _spawn(workdir, run_env, lim.timeout, python)
+    if timed_out:
+        msg = (
+            f"loading the model file and evaluating its forward once on the CPU took longer than "
+            f"{lim.timeout:.0f} s and was stopped; make the module-level code and the forward "
+            "cheaper (vectorize loops, smaller kernels), or propose with --no-dry-run when the "
+            "forward is fast only on the GPU"
+        )
+        return DryRunResult(False, msg, seconds, True, rc)
+    out: dict[str, Any] | None = None
+    if (workdir / DRY_RUN_FILE).is_file():
+        try:
+            out = json.loads((workdir / DRY_RUN_FILE).read_text())
+        except (json.JSONDecodeError, OSError):
+            out = None
+    if not isinstance(out, dict):
+        msg = _death_message("the dry run stopped without a result", rc, workdir)
+        return DryRunResult(False, msg, seconds, False, rc)
+    info = {k: v for k, v in out.items() if k not in ("ok", "error")}
+    ok = bool(out.get("ok"))
+    error = None if ok else str(out.get("error") or "the dry run failed")
+    return DryRunResult(ok, error, seconds, False, rc, info)
+
+
+def _spawn(
+    workdir: Path, env: dict[str, str], timeout: float, python: str | None = None
+) -> tuple[int | None, bool, float]:
+    """``python -m nefi.scientist.runner WORKDIR`` in its own process group, without stdin,
+    stdout/stderr captured in ``workdir``; the group is killed at ``timeout``. Returns
+    ``(returncode, timed_out, seconds)``."""
+    cmd = [python or sys.executable, "-m", "nefi.scientist.runner", str(workdir)]
+    t0 = time.perf_counter()
+    timed_out = False
+    with open(workdir / STDOUT_FILE, "wb") as out, open(workdir / STDERR_FILE, "wb") as err:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workdir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            start_new_session=True,
+        )
+        try:
+            rc: int | None = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+            rc = proc.wait()
+    return rc, timed_out, time.perf_counter() - t0
+
+
+def _death_message(head: str, rc: int | None, workdir: Path) -> str:
+    """``head`` with how the process ended (exit code or signal) and the end of its stderr."""
+    how = f"exit code {rc}"
+    if rc is not None and rc < 0:
+        try:
+            name = signal.Signals(-rc).name
+        except ValueError:
+            name = str(-rc)
+        hint = {
+            "SIGXCPU": " (CPU-time limit)",
+            "SIGXFSZ": " (output size limit)",
+            "SIGKILL": " (killed; often the memory limit)",
+            "SIGSEGV": " (crashed)",
+        }.get(name, "")
+        how = f"signal {name}{hint}"
+    tail = _tail(workdir / STDERR_FILE)
+    return f"{head} ({how})" + (f"; last lines of stderr:\n{tail}" if tail else "")
 
 
 def _tail(path: Path, n: int = 15) -> str:
@@ -349,11 +485,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 __all__ = [
+    "DRY_RUN_FILE",
+    "DRY_RUN_TIMEOUT",
     "FIGURE_FILES",
     "PASSTHROUGH_ENV",
+    "DryRunResult",
     "Job",
     "SandboxLimits",
     "SandboxResult",
+    "dry_run",
     "run",
     "sandbox_env",
 ]

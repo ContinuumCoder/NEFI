@@ -88,6 +88,8 @@ class ScientistConfig:
         out: root of run directories (``out/<task>/<timestamp>``).
         run_dir: exact run directory (overrides ``out``).
         memory_mb: address-space limit of an experiment on CPU.
+        dry_run: evaluate the forward of each new model file once in the sandbox before it is
+            registered (:meth:`~nefi.scientist.session.Session.propose`).
     """
 
     model: str = DEFAULT_MODEL
@@ -110,6 +112,7 @@ class ScientistConfig:
     out: str = "runs/scientist"
     run_dir: str | None = None
     memory_mb: float | None = None
+    dry_run: bool = True
 
     def session_config(self) -> SessionConfig:
         return SessionConfig(
@@ -122,6 +125,7 @@ class ScientistConfig:
             budget=self.budget,
             experiment_timeout=self.experiment_timeout,
             memory_mb=self.memory_mb,
+            dry_run=self.dry_run,
         )
 
     def to_dict(self) -> dict[str, Any]:

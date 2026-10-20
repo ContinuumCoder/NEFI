@@ -13,11 +13,13 @@ import dataclasses
 import functools
 import json
 import textwrap
+from pathlib import Path
 from typing import Any
 
 from .evidence import ACCEPT_CHI, ACCEPT_STRUCTURE, IMPROVEMENT_STOP
 from .llm import FINISH_MARKER
 from .model_spec import ALLOWED_IMPORTS, EXAMPLE_SOURCE, MAX_PARAMS, MECHANISMS_MODULE, noise_label
+from .sandbox import DRY_RUN_TIMEOUT
 
 TOOL_NAMES = (
     "inspect_data",
@@ -84,8 +86,15 @@ You work through seven tools:
    estimated) and how it varies with the signal, spatial correlation, spectrum, thumbnails, and
    for data with more than two axes the mean, std, min and max of every slice along the leading
    axis (`frames`). Call it once, first.
-2. `propose_model(source)` — submit a complete model file (below). It is checked without being
-   executed and receives an id (`v1`, `v2`, …); fix any reported problem and resubmit.
+2. `propose_model(source)` — submit a complete model file (below). It is checked statically,
+   then its forward runs once in the sandbox, a dry run on the CPU (at most {dry_limit:.0f} s; no
+   experiment is used): `PARAMS` at their `init` values and the field constant at the start
+   value of its `PRIOR` (1 for `nonnegative`, `positive` and `sparse`, the `init` a prior
+   states, the midpoint of `bounded` or `binary`, 0 for `unconstrained`). The file is rejected
+   when it fails to load, when `forward` raises (the traceback is shown), or when the output
+   does not have the data's shape, holds NaN or infinite values, or does not depend
+   differentiably on `x`. Otherwise it receives an id (`v1`, `v2`, …); fix any reported
+   problem and resubmit.
 3. `run_experiment(model_id)` — nefi inverts the measurement with that model while a fixed
    subset of the observed entries is held out of the fit (random entries, or whole slices of
    the data such as projections or frames; the task states which), and returns the evidence
@@ -135,7 +144,7 @@ than the stop threshold.
 {example}
 ```
 
-Rules, checked before anything runs:
+Rules, checked when the file is proposed (statically, then by the dry run of its forward):
 
 - Imports only from {imports} and, by name, the building blocks of
   `{mechanisms}` (the cheat sheet lists them), for example
@@ -161,7 +170,11 @@ Rules, checked before anything runs:
   differentiable torch operations end to end (no `.item()`, `.numpy()`, `.detach()`, `argmax`,
   rounding), create tensors with `device=x.device, dtype=x.dtype`, and combine the values of
   `p` with torch functions (not `math`), or they cannot be estimated. The forward is called
-  thousands of times on the native grid: keep it vectorized and fast.
+  thousands of times on the native grid: keep it vectorized and fast. It must return finite
+  values wherever the fit may go, starting with the dry run's constant field: guard the
+  operations that leave their domain — an exp that underflows to 0 followed by a log gives
+  −ln 0 = inf (write −ln(exp(−a)) as a, or clamp the argument of a log), divisions by a
+  vanishing denominator, sqrt or log of a negative number.
 - `PARAMS`: at most {max_params} entries `{{"init": v0, "min": lo, "max": hi, "log": bool}}`
   (plus `"per_scan": True` for a quantity that changes between recordings of the same
   instrument, such as an open-beam level, an ambient offset or a flash amplitude; the other
@@ -294,6 +307,10 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
 - Polish at the end: the optimizer stops where its budget ends, not where the physics does.
   With an experiment left, `polish_model` on the chosen model reruns it longer from several
   seeds; quote its estimates with their spread in `discovered_physics`.
+- A warm start from a model that stopped at the noise floor (`run.stop` ends in
+  `discrepancy`) keeps that field as it is whenever the revision meets the floor at once, so
+  the revision cannot move the field: warm start such a revision from an earlier model that
+  stopped above the floor, or start it cold.
 - Keep PARAMS few, with physically plausible brackets: every parameter costs 0.02 in the score
   and can trade off against the field.
 - Let the residual structure discriminate:
@@ -338,6 +355,22 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
   concentrations), intermediate values and soft edges in the reconstruction are themselves
   evidence of a blur or a resolution mismatch, even when the residual shows no edge signature:
   a free field imitates the blur, the prior reveals it.
+- The default TV strength (0.01) can be far too strong for recorded data. When the screen
+  asks for sharpening (a negative blur) and the reconstruction looks cartoon-like (flat
+  patches, lost texture), the prior is smoothing away what the data resolve: scan the TV
+  strength early — weaker (`piecewise_constant(tv=0.003)`, `tv=0.001`) and none — in one
+  parallel call, before adding instrument mechanisms.
+- nefi's σ estimate can be inflated on structured data (projections, fringes, sharp edges),
+  and the noise-floor stop then ends every fit early. When `sigma_data` looks large against
+  `noise.by_level` at its lowest level, or against the scatter of a region where nothing is
+  measured (the air around a CT object), give that number as `NOISE` (a float σ): the fit then
+  runs down to the real noise. χ in the evidence stays relative to `sigma_data` (the same for
+  every model), so χ_fit then falls below 1 by the ratio of the two; compare models by
+  `chi_holdout` and its per-slice values.
+- A `NOISE` dict changes the balance between the data term and the prior, not only the
+  weighting of the entries: the same `PRIOR` regularizes differently under it. Judge a
+  revision that changes `NOISE` like one that changes the prior strength, and rescan the
+  strength when the reconstruction changes character.
 
 {atlas}
 """
@@ -454,6 +487,15 @@ ATLAS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
                 "edge dipoles along the detector; high-frequency residual",
                 "blur_last",
                 "`separable_gaussian_blur` along the detector",
+            ),
+            (
+                "excess sharpness along the detector (projector footprint, binning, export "
+                "processing)",
+                "the screen's `blur_last` candidate fits a NEGATIVE blur; residual hatching along "
+                "the traces",
+                "blur_last",
+                "an unsharp mask along the detector (`separable_gaussian_blur` with a negative "
+                "weight) or sub-ray averaging over the bin",
             ),
             (
                 "attenuation outside the object",
@@ -671,6 +713,7 @@ def system_prompt() -> str:
         lo=ACCEPT_CHI[0],
         hi=ACCEPT_CHI[1],
         smax=ACCEPT_STRUCTURE,
+        dry_limit=DRY_RUN_TIMEOUT,
     )
 
 
@@ -886,18 +929,41 @@ experiment that fails or is stopped at the limit still uses one of the {rounds} 
 Several models in one `experiment` command count as one experiment each and, with
 `--parallel`, run concurrently when the GPU has room (the output says how many ran at a
 time). A polish is one experiment; the limit of each of its runs grows with its budget (the
-defaults are `--budget thorough --restarts 2`).{screen_note}
+defaults are `--budget thorough --restarts 2`), and it can take more than ten minutes: when
+your shell tool has a foreground time limit, run the polish command in the background with
+its output redirected to a file in the `drafts/` folder of this run directory, and read that
+file when the command has ended (other session commands wait while it runs).{screen_note}
+
+{dry_note}
 
 Integrity rules:
 
-- Work only inside this run directory; keep your draft model files in `{run}/drafts/`.
-- Never read files outside it, and never look for or open `hidden.*` files of the task.
+- Work only inside this run directory; keep your draft model files and any other scratch
+  files (notes, analysis scripts and their outputs) in `{run}/drafts/`. A file that has to
+  live in a shared directory (a common `/tmp`) must start with the run's name, `{run_name}_`,
+  so that parallel sessions never read or overwrite each other's files.
+- Never read files outside it (other than your own scratch files named so), and never look for
+  or open `hidden.*` files of the task.
 - Never edit nefi, the runner or the session's records (`session.json`, `transcript.jsonl`,
   `evidence/`, `experiments/`, `screens/`, `outcome.json`); the evidence is produced only by
   the experiment, screen and polish commands.
 {extra}- Write the hypothesis note (`--note`) before each experiment; keep PARAMS few.
 - Use at most {rounds} experiments, then finish.
 """
+
+#: the dry run of `scientist-session-propose`, in a session with it on (True) or off (False)
+_DRY_RUN_NOTE = {
+    True: (
+        "`scientist-session-propose` also runs the model's forward once on the CPU (the dry "
+        "run, at most {limit:.0f} s, no experiment used) and rejects a file whose forward "
+        "fails, printing what failed; `--no-dry-run` skips it, for a forward that is fast "
+        "enough only on the GPU."
+    ),
+    False: (
+        "The dry run of the forward is off in this session: `scientist-session-propose` checks "
+        "files statically only, so a forward that fails shows up in its experiment."
+    ),
+}
 
 _MISFIT_RULE = """\
 - This session shows the fit on the fitted entries only. Read the evidence only from the
@@ -920,10 +986,11 @@ def protocol_document(
     budget: str | int | None = None,
     images: bool = True,
     timeout: float | None = None,
+    dry_run: bool = True,
 ) -> str:
     """``PROTOCOL.md`` of a run directory: the system prompt, the command mapping for an
-    external agent, and the task (with the session's evidence mode, figure setting and
-    experiment time limit)."""
+    external agent, and the task (with the session's evidence mode, figure setting,
+    experiment time limit and whether proposals are dry-run)."""
     head = (
         "# nefi.scientist protocol\n\n"
         f"This run directory (`{run_dir}`) holds one investigation. The protocol below is the "
@@ -937,9 +1004,16 @@ def protocol_document(
     full = evidence == "full"
     commands = COMMANDS_SECTION.format(
         run=run_dir,
+        run_name=Path(run_dir).name or "run",
         rounds=max_rounds,
         timeout=limit,
         extra=extra,
+        dry_note=textwrap.fill(
+            _DRY_RUN_NOTE[bool(dry_run)].format(limit=min(DRY_RUN_TIMEOUT, limit)),
+            width=96,
+            break_long_words=False,
+            break_on_hyphens=False,
+        ),
         screen_row=(
             f"| `screen_residual` | `nefi scientist-session-screen {run_dir} v1 "
             "[--candidates blur,slices]` |\n"

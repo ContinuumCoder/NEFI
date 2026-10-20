@@ -23,7 +23,8 @@ name or prefix)::
     slices_axis{a}     a gain and an offset per slice along axis a (per view / frame / row / bin)
     drift_poly         gain and offset drifting along the slice axis, Legendre degree 3
     drift_fourier      the same with cos/sin terms of order 2 (the angle of a full turn)
-    blur, blur_last    separable Gaussian blur over the image axes / along the last axis
+    blur, blur_last    separable Gaussian blur over the image axes / along the last axis (a
+                       negative weight is sharpening, an unsharp mask: the data are sharper)
     scatter            a wide Gaussian halo added to the prediction
     offset_surface     additive degree-2 surface over the image axes
     gain_surface       multiplicative degree-2 surface (flat field, illumination)
@@ -409,7 +410,16 @@ def _blur(d: _Data, axes: list[int], name: str) -> _Correction | None:
     best, grid = _best_on_fit(d, trials)
     s, coef, corr, _ = best
     alpha = float(coef[0])
-    eq = s * math.sqrt(alpha) if alpha > 0 else 0.0
+    # α(G_σ ∗ p − p) ≈ (α σ² / 2) ∇²p: the variance α σ² of an added Gaussian when α > 0, an
+    # unsharp mask (the data sharper than the prediction) when α < 0
+    eq = math.copysign(s * math.sqrt(abs(alpha)), alpha) if alpha else 0.0
+    if alpha < 0:
+        summary = (
+            f"sharpening (negative blur) by ≈ {-eq:.3g} px: σ {s:g} px × {alpha:.3g} over axes "
+            f"{list(axes)}, an unsharp mask — the data are sharper than the prediction"
+        )
+    else:
+        summary = f"σ {s:g} px × {alpha:.3g} (an added PSF of ≈ {eq:.3g} px) over axes {list(axes)}"
     return _Correction(
         name,
         2,
@@ -418,10 +428,11 @@ def _blur(d: _Data, axes: list[int], name: str) -> _Correction | None:
             "sigma_px": s,
             "alpha": alpha,
             "sigma_equivalent_px": eq,
+            "sharpening": alpha < 0,
             "offset": coef[1],
             "axes": list(axes),
         },  # fmt: skip
-        f"σ {s:g} px × {alpha:.3g} (an added PSF of ≈ {eq:.3g} px) over axes {list(axes)}",
+        summary,
         {"grid": [{"sigma_px": k, "removed_fit": v} for k, v in grid]},
     )
 

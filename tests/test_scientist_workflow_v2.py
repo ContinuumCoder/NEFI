@@ -887,3 +887,158 @@ def test_warm_start_bookkeeping_and_refusals(tmp_path, monkeypatch):
     ws = fake.calls[-1]["options"]["warm_start"]
     assert ws["model_id"] == "v1" and ws["params"] == {"gain": 1.2} and ws["state"] is None
     assert "warm start" in (s.run_dir / "notebook.md").read_text()
+
+
+# =============================================================================================
+# v2.1: dry runs at proposal, best states of early stops, sharpening, the campaign's lessons
+# =============================================================================================
+def test_start_level_follows_the_prior_head():
+    from nefi.scientist.runner import start_level
+
+    assert start_level("nonnegative + piecewise_constant")[0] == pytest.approx(1.0)
+    assert start_level("nonnegative(init=0.02)")[0] == pytest.approx(0.02)
+    assert start_level("positive + tv")[0] == pytest.approx(1.0)
+    assert start_level("bounded(lo=0.003, hi=0.25) + smooth")[0] == pytest.approx(0.1265)
+    level, origin = start_level("unconstrained + tv")
+    assert level == 0.0 and "unconstrained" in origin
+
+
+def _gain_model(body: str) -> str:
+    return (
+        '"""A gain."""\nimport torch\n\nPARAMS = {"gain": {"init": 1.0, "min": 0.5, "max": 2.0}}\n'
+        'PRIOR = "nonnegative"\n\n\ndef forward(x, p):\n' + body
+    )
+
+
+DRY_FAILURES = {
+    "nan": ('    return p["gain"] * torch.sqrt(x - 2.0)\n', ["non-finite", "256 NaN"]),
+    "inf": (
+        '    return -torch.log(torch.exp(-200.0 * x)) * p["gain"]\n',
+        ["non-finite", "256 infinite", "−ln 0"],
+    ),
+    "shape": ('    return p["gain"] * x[:8]\n', ["shape (8, 16)", "shape (16, 16)"]),
+    "raise": ('    raise ValueError("boom from the forward")\n', ["boom from", "model_v1.py"]),
+    "detached": ('    return p["gain"] * x.detach()\n', ["differentiably"]),
+}
+
+
+def test_propose_dry_runs_the_forward_and_rejects_what_would_fail(tmp_path, cli):
+    import tempfile
+
+    task_dir = _task_dir(tmp_path)
+    run = tmp_path / "dry"
+
+    def scratch() -> set[Path]:  # dry-run scratch directories of this run
+        return set(Path(tempfile.gettempdir()).glob(f"nefi-dry-run-{run.name}-*"))
+
+    before = scratch()
+    s = Session.create(task_dir, run, SessionConfig(max_rounds=2))
+    for name, (body, words) in DRY_FAILURES.items():
+        res = s.propose(_gain_model(body), note=name)
+        assert not res.ok and res.errors[0].startswith("dry run: "), (name, res.errors)
+        for word in words:
+            assert word in res.errors[0], (name, word, res.errors[0])
+        assert not res.dry_run["ok"] and res.dry_run["field_level"] == 1.0
+    good = s.propose(_gain_model('    return p["gain"] * x\n'))
+    assert good.ok and good.model_id == "v1" and good.dry_run["ok"], good.errors
+    assert good.dry_run["output_shape"] == [N, N] and good.dry_run["field_level"] == 1.0
+    assert good.dry_run["output_range"] == [pytest.approx(1.0, rel=1e-4)] * 2
+    assert "dry_run" in good.to_dict() and "nonnegative" in good.dry_run["level_source"]
+    # no experiment was used or recorded, and no scratch directory is left behind
+    s = Session.open(run)
+    assert s.rounds_used == 0 and not s.state["experiments"]
+    assert not any((run / "experiments").iterdir())
+    assert len(s.state["invalid_proposals"]) == len(DRY_FAILURES) and s.consecutive_invalid == 0
+    assert all(not p["dry_run"]["ok"] for p in s.state["invalid_proposals"])
+    assert s.state["models"]["v1"]["dry_run"]["ok"]
+    assert scratch() == before
+    assert "dry run**: forward evaluated once at x = 1" in (run / "notebook.md").read_text()
+    # the command line rejects with exit code 1; --no-dry-run registers after the static check
+    draft = run / "drafts" / "shape.py"
+    draft.write_text(_gain_model(DRY_FAILURES["shape"][0]))
+    code, out = cli("scientist-session-propose", run, draft)
+    assert code == 1 and json.loads(out)["errors"][0].startswith("dry run: ")
+    code, out = cli("scientist-session-propose", run, draft, "--no-dry-run")
+    assert code == 0 and json.loads(out)["model_id"] == "v2" and "dry_run" not in json.loads(out)
+    assert Session.open(run).state["models"]["v2"]["dry_run"] == "off"
+    protocol = (run / "PROTOCOL.md").read_text()
+    assert "--no-dry-run" in protocol and "its forward runs once in the sandbox" in protocol
+    # a session without dry runs; an older session.json without the setting re-opens
+    off = Session.create(task_dir, tmp_path / "off", SessionConfig(max_rounds=1, dry_run=False))
+    assert off.propose(_gain_model(DRY_FAILURES["nan"][0])).ok
+    assert "dry run of the forward is off" in (tmp_path / "off" / "PROTOCOL.md").read_text()
+    state = json.loads((run / "session.json").read_text())
+    del state["config"]["dry_run"]
+    (run / "session.json").write_text(json.dumps(state))
+    assert Session.create(task_dir, run, SessionConfig(max_rounds=2)).config.dry_run
+
+
+class _EarlyStopSandbox(FakeSandbox):
+    """Polish runs whose last stage stopped early and returned to its best state."""
+
+    def __call__(self, *args, **kw):
+        from nefi.scientist.runner import best_state_note
+
+        res = super().__call__(*args, **kw)
+        if kw.get("budget") == "thorough":
+            stage = {"name": "fine", "steps": 801, "best_step": 0, "best_data_loss": 0.0123}
+            res.evidence["run"]["stop"] = ["completed", "early_stop"]
+            res.evidence["run"]["decisions"] = {"early_stop": best_state_note(stage)}
+        return res
+
+
+def test_polish_rows_name_each_stop_and_the_restored_best_state(tmp_path, monkeypatch, cli):
+    import nefi.scientist.session as session_mod
+    from nefi.scientist.runner import best_state_note
+
+    note = best_state_note({"name": "fine", "steps": 801, "best_step": 0, "best_data_loss": 0.0123})
+    assert "started from (step 0, data loss 0.0123), which was restored" in note
+    later = best_state_note({"name": "s", "steps": 400, "best_step": 312, "best_data_loss": 2.0})
+    assert "best state it measured (step 312, data loss 2)" in later
+    s, _ = _session(tmp_path, monkeypatch, SPECS, rounds=3, models=2)
+    monkeypatch.setattr(session_mod, "sandbox_run", _EarlyStopSandbox(SPECS))
+    run = s.run_dir
+    assert cli("scientist-session-experiment", run, "v2")[0] == 0
+    code, out = cli("scientist-session-polish", run, "v2", "--restarts", "1")
+    res = json.loads(out)
+    stops = [r["stop"] for r in res["polish"]["runs"]]
+    assert code == 0 and stops == ["completed, early_stop (best state restored)"] * 2
+    assert "which was restored" in res["run"]["decisions"]["early_stop"]
+    notebook = (run / "notebook.md").read_text()
+    assert "| steps | stop | params |" in notebook
+    assert "early_stop (best state restored)" in notebook
+
+
+def test_screen_names_a_negative_blur_sharpening():
+    rng = np.random.default_rng(8)
+    p = _blur_np(_shapes(), 1.0)
+    y = p + 1.5 * (p - _blur_np(p, 1.0)) + 0.005 * rng.standard_normal(p.shape)
+    r = screen(_recon(y, p, 0.005), ["blur"])
+    c = next(x for x in r["candidates"] if x["name"] == "blur")
+    assert c["coefficients"]["alpha"] < 0 and c["coefficients"]["sharpening"]
+    assert c["coefficients"]["sigma_equivalent_px"] < 0
+    assert c["summary"].startswith("sharpening (negative blur) by ≈")
+    assert "the data are sharper than the prediction" in screen_markdown(r)
+    planted = screen(_recon(_blur_np(p, 1.5), p, 0.005), ["blur"])["candidates"][0]
+    assert not planted["coefficients"]["sharpening"] and "added PSF" in planted["summary"]
+
+
+def test_protocol_states_the_dry_run_and_the_campaign_lessons():
+    text = system_prompt()
+    for words in (
+        "a dry run on the CPU",  # the proposal runs the forward once
+        "excess sharpness along the detector",  # the CT atlas row
+        "fits a NEGATIVE blur",
+        "scan the TV",  # a strong default TV and the screen's sharpening
+        "`noise.by_level` at its lowest level",  # an inflated σ estimate
+        "stopped above the floor",  # warm starts from a model at the noise floor
+        "balance between the data term and the prior",  # a NOISE dict
+    ):
+        assert words in text, words
+    assert "walnut" not in text.lower()
+    summary = {"name": "t", "brief": "b", "unknown": {"field_names": ["x"], "shape": [4, 4]},
+               "data": {"shape": [4, 4], "dtype": "float32", "observed_fraction": 1.0},
+               "known": {}, "holdout": "none", "budget": 100}  # fmt: skip
+    full = protocol_document(summary, run_dir="/runs/x-run", max_rounds=3)
+    assert "run the polish command in the background" in full and "`x-run_`" in full
+    assert "--no-dry-run" in full and "at most 120 s" in full

@@ -291,6 +291,12 @@ class FieldStats:
     dynamic_range: float = 1.0  # p99 / p1 of |x|
 
 
+#: the key of ``RunStats.decisions`` that says an early stop returned to the best state it measured
+BEST_STATE_DECISION = "early_stop"
+#: the decisions of a run the agent sees (``EvidencePacket.agent_view``), in this order
+SHOWN_DECISIONS = ("representation", "noise", "init", "curriculum", BEST_STATE_DECISION)
+
+
 @dataclass
 class RunStats:
     """How the inversion went."""
@@ -654,9 +660,7 @@ class EvidencePacket:
                 "device": self.run.device,
                 "data_loss_curve": [_round(curve[i]) for i in idx] if curve else [],
                 "decisions": {
-                    k: self.run.decisions[k]
-                    for k in ("representation", "noise", "init", "curriculum")
-                    if k in self.run.decisions
+                    k: self.run.decisions[k] for k in SHOWN_DECISIONS if k in self.run.decisions
                 },
             }
         return v
@@ -1345,12 +1349,14 @@ __all__ = [
     "ACCEPT_CHI",
     "ACCEPT_STRUCTURE",
     "BEST_RULES",
+    "BEST_STATE_DECISION",
     "EVIDENCE_MODES",
     "IMPROVEMENT_STOP",
     "EvidencePacket",
     "FieldStats",
     "ResidualStats",
     "RunStats",
+    "SHOWN_DECISIONS",
     "best_packet",
     "chi_band",
     "compute_evidence",

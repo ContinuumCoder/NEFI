@@ -2,8 +2,9 @@
 
 Robustness features (all optional, see :class:`Curriculum` / :class:`OptimConfig`): gradient
 clipping,
-NaN guard with state rollback and LR back-off, EMA of parameters, early stopping on the data loss,
-Morozov discrepancy stopping, multi-restart (best final data loss), wall-clock budget, checkpoint
+NaN guard with state rollback and LR back-off, EMA of parameters, early stopping on the data loss
+(the stage ends at the best state it measured, see :meth:`Solver._run_stage`), Morozov
+discrepancy stopping, multi-restart (best final data loss), wall-clock budget, checkpoint
 callbacks, deterministic seeding.
 
 Performance switches (all off by default; see ``docs/performance.md``): ``compile="field" |
@@ -85,6 +86,37 @@ def normalize_autocast(autocast: str | torch.dtype | None) -> torch.dtype | None
     elif str(autocast).lower() in AUTOCAST_DTYPES:
         return AUTOCAST_DTYPES[str(autocast).lower()]
     raise ConfigError(f"autocast must be None, 'bf16' or 'fp16', got {autocast!r}")
+
+
+@torch.no_grad()
+def _copy_params(params: Sequence[torch.Tensor], into: list[torch.Tensor] | None):
+    """A copy of ``params`` (written into ``into`` when given, without allocating)."""
+    if into is None:
+        return [prm.detach().clone() for prm in params]
+    for dst, prm in zip(into, params):
+        dst.copy_(prm)
+    return into
+
+
+@torch.no_grad()
+def _restore_params(params: Sequence[torch.Tensor], state: Sequence[torch.Tensor]) -> bool:
+    """Copy ``state`` back into ``params``; False (nothing copied) when a callback replaced or
+    reshaped a parameter in the meantime."""
+    if len(state) != len(params) or any(s.shape != p.shape for s, p in zip(state, params)):
+        return False
+    for prm, src in zip(params, state):
+        prm.copy_(src)
+    return True
+
+
+def final_data_loss(history: dict, stage_results: Sequence[dict]) -> float:
+    """Data loss of the state a run ends in: the restored best state when its last stage ended
+    with an early stop (``best_restored``), else the last recorded value (``inf`` without one)."""
+    last = stage_results[-1] if stage_results else {}
+    if last.get("best_restored") and last.get("best_data_loss") is not None:
+        return float(last["best_data_loss"])
+    h = history.get("data_loss")
+    return float(h[-1]) if h else math.inf
 
 
 def _fresh_function(fn: Callable, tag: str) -> Callable:
@@ -342,6 +374,21 @@ class Solver:
         raise SolverError(f"unknown optimizer {oc.optimizer!r}")
 
     def _run_stage(self, sidx: int, stage: Stage) -> None:
+        """Run one stage.
+
+        With ``early_stop_patience`` the stage keeps a copy of every parameter the optimizer
+        updates (the field's and the operator's trainable ones) at the lowest data loss it has
+        measured once annealed, and a stage that ends with ``"early_stop"`` returns to that
+        state: after patience steps without improvement the last state is no better than the
+        best one, and can be much worse (a warm start's first full-size steps can shake a
+        converged field, for example).
+        The copy is taken before the step's update, so it is exactly the state whose loss was
+        recorded (L-BFGS, which evaluates inside its step, keeps the state after the step). The
+        restore comes after the EMA copy and replaces it: the EMA average is never evaluated
+        during the stage, the restored state is. Buffers are not part of the copy. The stage
+        info records ``best_step`` (the step whose loss was the lowest, ``None`` when nothing
+        was tracked), ``best_data_loss`` and ``best_restored``.
+        """
         p = self.problem
         cur = self.curriculum
         dom = p.domain if stage.shape is None else p.domain.at(stage.shape)
@@ -373,6 +420,10 @@ class Solver:
         good_state = [prm.detach().clone() for prm in params] if self.nan_guard else None
         bad_steps, lr_mult = 0, 1.0
         best_data, since_best = math.inf, 0
+        # the best measured state of the stage: restored when the stage ends with early_stop
+        keep_best = bool(cur.early_stop_patience)
+        best_loss, best_step = math.inf, None
+        best_state: list[torch.Tensor] | None = None
         last_comps: dict[str, float] = {}
         steps_run = 0
         stop_reason = "completed"
@@ -438,6 +489,11 @@ class Solver:
             # one device synchronization per step: total + every component together
             vals = torch.stack([total.detach(), *comps_t.values()]).tolist()
             tot, comps = vals[0], dict(zip(comps_t.keys(), vals[1:]))
+            data_loss = losses.data_loss(comps)
+            # early and discrepancy stops (and the best state) wait for annealing to finish,
+            # otherwise never-trained high-frequency bands would be switched on at evaluation
+            annealed = progress >= 1.0
+            better = keep_best and annealed and data_loss < best_loss
             if not is_lbfgs:
                 if self.nan_guard and not math.isfinite(tot):
                     bad_steps += 1
@@ -458,6 +514,9 @@ class Solver:
                             "check the operator / losses for numerical issues"
                         )
                     continue
+                if better:  # the parameters this loss was evaluated at: before the update
+                    best_state = _copy_params(params, best_state)
+                    best_loss, best_step = data_loss, step
                 scaler = self._scaler
                 if cur.optim.grad_clip:
                     if scaler is not None:
@@ -471,13 +530,15 @@ class Solver:
                 bad_steps = 0
                 if self.nan_guard and step % self.checkpoint_every == 0:
                     good_state = [prm.detach().clone() for prm in params]
+            elif better:  # L-BFGS evaluated its closure inside step(): the state it ends at
+                best_state = _copy_params(params, best_state)
+                best_loss, best_step = data_loss, step
             if ema is not None:
                 ema.update()
 
             # ---- bookkeeping ----
             steps_run += 1
             last_progress = progress
-            data_loss = losses.data_loss(comps)
             elapsed = time.perf_counter() - self._t0
             self.history["step"].append(step)
             self.history["global_step"].append(self.global_step)
@@ -508,9 +569,7 @@ class Solver:
                 cb.on_step(self, state)
             self.global_step += 1
 
-            # ---- stopping criteria (early/discrepancy stops wait for annealing to finish,
-            # otherwise never-trained high-frequency bands would be switched on at evaluation) --
-            annealed = progress >= 1.0
+            # ---- stopping criteria (once annealed, see above) ----
             if cur.early_stop_patience and annealed:
                 if data_loss < best_data - cur.early_stop_min_delta:
                     best_data, since_best = data_loss, 0
@@ -536,6 +595,9 @@ class Solver:
 
         if ema is not None:
             ema.copy_to()
+        restored = False
+        if stop_reason == "early_stop" and best_state is not None:
+            restored = _restore_params(params, best_state)  # after (and instead of) the EMA copy
         synchronize(self.device)
         # progress the field was actually trained at: an adaptive override (callback) wins, an
         # early stop keeps the last value, a completed step clock ends at progress_at(steps)
@@ -552,6 +614,9 @@ class Solver:
             "stop": stop_reason,
             "lr_mult": lr_mult,
             "final_progress": float(final_progress),
+            "best_step": best_step,
+            "best_data_loss": None if best_step is None else float(best_loss),
+            "best_restored": restored,
         }
         self.stage_results.append(info)
         for cb in self.callbacks:
@@ -651,8 +716,9 @@ class Solver:
 
     @torch.no_grad()
     def _final_data_loss(self) -> float:
-        h = self.history.get("data_loss")
-        return float(h[-1]) if h else math.inf
+        """Data loss of the state the run ends in: the restored best state of an early stop,
+        else the last step's."""
+        return final_data_loss(self.history, self.stage_results)
 
     def _finalize(self) -> Result:
         p = self.problem
