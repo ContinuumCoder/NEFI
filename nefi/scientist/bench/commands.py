@@ -8,7 +8,8 @@
                                                    # runs the grid, returns the results directory
     report(results_dir) -> str                     # rebuilds the tables / figures, returns markdown
     prepare_cmd(...) -> str                        # session directories for an external agent
-    collect_cmd(out) -> str                        # evaluates finished runs, returns markdown
+    collect_cmd(out, transfer=False) -> str        # evaluates finished runs, returns markdown
+    transfer_cmd(run_dir, ...) -> str              # transfer test of one run, returns JSON
 
 ``None`` arguments take the defaults of ``configs/scientist_bench.yaml`` when that file is
 available (a source checkout), else :func:`builtin_defaults`.
@@ -21,6 +22,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ...errors import ConfigError
 from . import campaign
 from .tasks import TASK_NAMES
 from .tasks import make_task as _make_task
@@ -107,6 +109,7 @@ def bench(
     collect: bool = False,
     agent_model: str | None = None,
     config: str | None = None,
+    transfer: bool = False,
 ) -> str:
     """Run the benchmark grid (or prepare / collect external-agent runs).
 
@@ -127,12 +130,17 @@ def bench(
             (:func:`~.campaign.collect`).
         agent_model: name of the external agent's model (``prepare``).
         config: a YAML file with defaults.
+        transfer: collect, then the transfer test of every finished run of a real task on a
+            second recording (:func:`~.campaign.run_transfers`; ``tasks`` restricts it).
 
     Returns:
         The results (campaign) directory.
     """
     d = load_defaults(config)
     out_ = str(_pick(out, "out", d))
+    if transfer:
+        collect_cmd(out_, transfer=True, tasks=tasks)
+        return out_
     if prepare:
         prepare_cmd(
             tasks,
@@ -217,11 +225,102 @@ def prepare_cmd(
     )
 
 
-def collect_cmd(out: str) -> str:
+def collect_cmd(out: str, *, transfer: bool = False, tasks: Sequence[str] | None = None) -> str:
     """Evaluate finished runs and run the missing fixed conditions (literal, oracle and the
-    human baselines of the real tasks; ``scientist-bench --collect``); returns the markdown
-    report."""
-    return campaign.collect(out)
+    human baselines of the real tasks; ``scientist-bench --collect``); with ``transfer``
+    (``--collect --transfer``) also the transfer test of every finished run of a real task
+    (``tasks`` restricts it). Returns the markdown report."""
+    return campaign.collect(out, transfer=bool(transfer), transfer_tasks=tasks)
+
+
+def _campaign_root(run: Path) -> Path | None:
+    for p in (run, *run.parents):
+        if (p / campaign.HIDDEN_DIR).is_dir() and (
+            (p / campaign.CAMPAIGN_FILE).is_file() or (p / campaign.MANIFEST_FILE).is_file()
+        ):
+            return p
+    return None
+
+
+def transfer_cmd(
+    run_dir: str,
+    task: str | None = None,
+    out: str | None = None,
+    per_scan: Sequence[str] | str | None = None,
+    device: str | None = None,
+    budget: str | int | None = None,
+    seed: int | None = None,
+    size: str | int | None = None,
+    timeout: float | None = None,
+) -> str:
+    """The transfer test of one finished run (``nefi scientist-transfer RUN_DIR``).
+
+    The run is an agent session (``outcome.json``), a fixed model-file run or a human
+    baseline. Its task comes from the campaign it belongs to (``OUT/_hidden``), else from
+    ``task``: a task directory with its hidden files or a benchmark task name (generated from
+    ``$NEFI_DATA``; default: the public name and seed of the run's ``task/`` copy).
+    ``per_scan`` names the parameters refitted on the second recording (default: the model
+    file's ``"per_scan": True`` flags; ``"all"`` frees every parameter).
+
+    Returns:
+        JSON text: the transfer result (``RUN_DIR/transfer/transfer.json`` unless ``out``).
+    """
+    from ..task import Task
+    from .transfer import ensure_recording, transfer_run
+
+    run = Path(run_dir).resolve()
+    if not run.is_dir():
+        raise ConfigError(f"{run} is not a run directory")
+    ps: Sequence[str] | str | None = per_scan
+    if isinstance(ps, str):
+        ps = "all" if ps.strip() == "all" else [s.strip() for s in ps.split(",") if s.strip()]
+    elif ps is not None and list(ps) == ["all"]:
+        ps = "all"
+    hidden, recording, condition = None, None, None
+    sz = None if size is None else task_size(size)
+    root = _campaign_root(run) if task is None else None
+    if root is not None:
+        ident = campaign._identify(root, run, campaign._manifest(root))
+        if ident is not None:
+            st, man = campaign._settings(root), campaign._manifest(root)
+            sz = sz or str(man.get("size") or st.get("size") or "default")
+            seed = int(ident["seed"]) if seed is None else int(seed)
+            if budget is None:
+                budget = man.get("budget", st.get("budget"))
+            hidden = campaign._load_hidden(root, ident["task"], seed, sz)
+            cond = str(ident["condition"])
+            condition = None if cond in campaign.AGENT_CONDITIONS else cond
+            recording = ensure_recording(
+                campaign.second_recording_dir(root, ident["task"], seed), ident["task"], seed, sz
+            )
+    if hidden is None:
+        public = Task.load(run / "task", hidden=False) if (run / "task").is_dir() else None
+        if task is not None and Path(task).is_dir():
+            hidden = Task.load(task, hidden=True)
+        else:
+            name = task or (campaign._BENCH_OF_PUBLIC.get(public.name) if public else None)
+            if not name:
+                raise ConfigError(
+                    "cannot tell the run's benchmark task; pass --task NAME or a task directory"
+                )
+            meta = public.meta if public is not None else {}
+            seed = int(meta.get("seed", 0)) if seed is None else int(seed)
+            sz = sz or str(meta.get("size") or "default")
+            hidden = _make_task(name, seed=seed, size=sz)
+    res = transfer_run(
+        hidden,
+        run,
+        Path(out) if out else None,
+        condition=condition,
+        recording=recording,
+        per_scan=ps,
+        seed=seed,
+        size=sz or "default",
+        device=device or "auto",
+        budget=budget,
+        timeout=timeout,
+    )
+    return json.dumps(res, indent=1, ensure_ascii=False, default=str)
 
 
 __all__ = [
@@ -234,4 +333,5 @@ __all__ = [
     "prepare_cmd",
     "report",
     "task_size",
+    "transfer_cmd",
 ]

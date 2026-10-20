@@ -28,6 +28,20 @@ The sandbox (:func:`nefi.scientist.sandbox.run`) starts this module in a fresh p
    Poisson data the fit curve is the mean deviance per fitted entry, for a signal-dependent
    model the mean ``(residual / σ)²``; both have the noise floor 1).
 
+5. stores the solution in ``state.pt`` (:data:`STATE_FILE`): the field's parameters
+   (``state_dict``), the final field values and the nuisance estimates in natural units — what a
+   later model's ``WARM_START`` starts from.
+
+The session may put ``options.json`` (:data:`OPTIONS_FILE`) next to ``job.json``:
+``{"warm_start": {"model_id", "state", "params"}}`` starts the inversion from a stored solution
+(:func:`warm_start`: the field when its parameters fit this model's representation and reproduce
+the stored field, and every ``PARAMS`` entry of the same name; with a restored field the
+annealing is skipped and the learning rate lowered by :data:`WARM_LR_FACTOR` after a warm-up,
+so the fit continues from that solution, and a restored solution that already meets the noise
+floor is kept unchanged — the solver's stop would otherwise follow one optimizer step), and
+``{"budget_override": true}`` makes the job budget replace a ``BUDGET`` of the model file
+(polishing).
+
 It always exits 0: any exception is written to ``evidence.json["error"]`` with a short traceback
 of the model-file frames, so the agent can fix its model.
 """
@@ -68,6 +82,16 @@ log = logging.getLogger("nefi.scientist")
 POISSON_TAU = 1.0
 #: noise-floor factor ``τ`` of the discrepancy stop of a signal-dependent noise model
 WEIGHTED_TAU = 1.0
+#: the stored solution of an experiment (field parameters and values, nuisance estimates)
+STATE_FILE = "state.pt"
+#: optional settings the session writes next to ``job.json`` (warm start, budget override)
+OPTIONS_FILE = "options.json"
+#: learning-rate factor of an inversion that continues from a restored field
+WARM_LR_FACTOR = 0.3
+#: the learning rate of a restored field ramps up over at most this many steps
+WARM_WARMUP_STEPS = 50
+#: a restored field must reproduce the stored one to this relative difference
+WARM_FIELD_TOL = 0.02
 
 
 def data_sigma(task: Task) -> tuple[float, str, bool, str]:
@@ -220,6 +244,138 @@ def effective_budget(
     return task_budget if t <= m else model_budget
 
 
+def read_options(workdir: Path) -> dict[str, Any]:
+    """The session's ``options.json`` of an experiment directory (``{}`` when there is none)."""
+    p = Path(workdir) / OPTIONS_FILE
+    if not p.is_file():
+        return {}
+    try:
+        d = json.loads(p.read_text())
+    except (OSError, ValueError):
+        log.warning("ignoring unreadable %s", p)
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_state(
+    workdir: Path, problem: Any, nuisance: NuisanceForward, spec: ModelSpec, x: torch.Tensor
+) -> Path | None:
+    """Write ``state.pt``: the field's parameters and values and the nuisance estimates."""
+    path = Path(workdir) / STATE_FILE
+    try:
+        torch.save(
+            {
+                "format": 1,
+                "model_id": spec.model_id,
+                "field": {k: v.detach().cpu() for k, v in problem.field.state_dict().items()},
+                "x": x.detach().cpu().float(),
+                "params": nuisance.estimates(),
+                "representation": spec.representation,
+                "prior": spec.prior,
+            },
+            path,
+        )
+    except Exception as e:  # noqa: BLE001 - a missing state only disables warm starts from it
+        log.warning("could not store the experiment state: %s", e)
+        return None
+    return path
+
+
+def warm_start(
+    problem: Any,
+    nuisance: NuisanceForward,
+    spec: ModelSpec,
+    ws: dict[str, Any],
+    field_name: str,
+) -> tuple[str, bool]:
+    """Start ``problem`` from a stored solution: ``(decision text, field restored)``.
+
+    Every ``PARAMS`` entry that the source estimated under the same name starts from that
+    estimate (clamped into this model's bracket). The field's parameters are restored when they
+    have the same names and shapes (the same representation on the same grid) and reproduce the
+    stored field to :data:`WARM_FIELD_TOL` (the same prior head); the annealing of the
+    curriculum is then switched off, its learning rate multiplied by :data:`WARM_LR_FACTOR` and
+    warmed up over the first steps (:data:`WARM_WARMUP_STEPS`: a full-size first optimizer step
+    would shake a converged field), so the fit continues from the stored solution instead of
+    starting over. Otherwise the field starts cold.
+    """
+    src = str(ws.get("model_id") or "the stored model")
+    state: Any = None
+    if ws.get("state"):
+        try:
+            state = torch.load(str(ws["state"]), map_location="cpu", weights_only=True)
+        except Exception as e:  # noqa: BLE001 - fall back to the parameters of the packet
+            log.warning("cannot read the warm-start state %s: %s", ws["state"], e)
+    values: dict[str, float] = {}
+    for source in (
+        ws.get("params"),
+        (state or {}).get("params") if isinstance(state, dict) else None,
+    ):
+        for k, v in dict(source or {}).items():
+            try:
+                if math.isfinite(float(v)):
+                    values[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+    shared = [k for k in spec.params if k in values]
+    with torch.no_grad():
+        for k in shared:
+            nuisance.raw[k].fill_(spec.params[k].to_raw(values[k]))
+    parts = [
+        f"warm start from {src}: "
+        + (f"PARAMS {', '.join(shared)}" if shared else "no shared PARAMS")
+    ]
+    restored, why = False, "no stored field"
+    fstate = state.get("field") if isinstance(state, dict) else None
+    if isinstance(fstate, dict):
+        own = problem.field.state_dict()
+        same = set(own) == set(fstate) and all(
+            tuple(own[k].shape) == tuple(fstate[k].shape) for k in own
+        )
+        if not same:
+            why = "the representation differs"
+        else:
+            cold = {k: v.detach().clone() for k, v in own.items()}
+            problem.field.load_state_dict(fstate)
+            ref = state.get("x")
+            rel = math.inf
+            if torch.is_tensor(ref):
+                coords = problem.domain.coords(device=problem.device, dtype=problem.dtype)
+                with torch.no_grad():
+                    now = problem.field(coords, 1.0)[field_name].detach().cpu().double()
+                ref = ref.double()
+                if tuple(now.shape) == tuple(ref.shape):
+                    rel = float((now - ref).norm() / ref.norm().clamp_min(1e-12))
+            if rel <= WARM_FIELD_TOL:
+                restored = True
+            else:
+                problem.field.load_state_dict(cold)
+                why = f"the stored field does not reproduce under this prior (difference {rel:.2g})"
+    if restored:
+        stages = problem.curriculum.stages if problem.curriculum is not None else []
+        for st in stages:
+            st.anneal = False
+            st.lr *= WARM_LR_FACTOR
+            st.lr_schedule = "warmup_cosine"
+            st.warmup_steps = max(1, min(WARM_WARMUP_STEPS, st.steps // 10))
+        parts.append(
+            f"field restored (annealing off, learning rate × {WARM_LR_FACTOR:g} after a warm-up)"
+        )
+    else:
+        parts.append(f"field cold ({why})")
+    return ", ".join(parts), restored
+
+
+def stopped_at_once(result: Any) -> bool:
+    """True when the inversion stopped at the noise floor on its first step: the state it
+    started from already met the floor (the solver's stop follows one optimizer step)."""
+    stages = getattr(result, "stage_results", None) or []
+    if not stages:
+        return False
+    last = stages[-1]
+    return str(last.get("stop")) == "discrepancy" and int(last.get("steps", 0)) <= 1
+
+
 def short_traceback(exc: BaseException, limit: int = 2500) -> str:
     """The exception chain with the frames that belong to the model file (``model_*.py``)."""
     chain: list[BaseException] = []
@@ -315,6 +471,7 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
     from nefi.utils.device import resolve_device
     from nefi.utils.seed import seed_everything
 
+    (workdir / STATE_FILE).unlink(missing_ok=True)  # never leave the state of an earlier run
     seed_everything(job.seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
     torch.backends.cudnn.benchmark = False
@@ -364,8 +521,12 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         native_shape=task.shape,
         name=f"model_{job.model_id}",
     )
+    options = read_options(workdir)
     task_budget = job.budget if job.budget is not None else task.budget
-    budget = effective_budget(task_budget, spec.budget, task.shape)
+    if options.get("budget_override") and job.budget is not None:
+        budget = job.budget  # polishing: the job budget replaces a BUDGET of the model file
+    else:
+        budget = effective_budget(task_budget, spec.budget, task.shape)
 
     t0 = time.perf_counter()
     problem = nefi.from_forward(
@@ -403,8 +564,27 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
             f"{auto.get('curriculum', '')}, Poisson discrepancy stop (mean deviance per fitted "
             f"entry <= {POISSON_TAU**2:g} once annealed)"
         ).lstrip(", ")
+    snapshot = None
+    if isinstance(options.get("warm_start"), dict):  # after the weights: the same objective
+        note, restored = warm_start(problem, nuisance, spec, options["warm_start"], task.field_name)
+        auto["init"] = f"{auto['init']}; {note}" if auto.get("init") else note
+        if restored:
+            snapshot = (
+                {k: v.detach().clone() for k, v in problem.field.state_dict().items()},
+                {k: v.detach().clone() for k, v in nuisance.state_dict().items()},
+            )
     setup_s = time.perf_counter() - t0
     result = nefi.invert(problem, device=job.device, seed=job.seed, callbacks=callbacks)
+    if snapshot is not None and stopped_at_once(result) and not problem.postprocess:
+        # the restored solution met the noise floor before any step: keep it as it was
+        problem.field.load_state_dict(snapshot[0])
+        nuisance.load_state_dict(snapshot[1])
+        with torch.no_grad():
+            raw_fields, pred_t = problem.evaluate(progress=1.0)
+        result.fields = {k: v.detach().cpu() for k, v in raw_fields.items()}
+        result.raw_fields = dict(result.fields)
+        result.pred = pred_t.detach().cpu()
+        auto["init"] += "; it met the noise floor at once and is kept unchanged"
 
     # ---- evidence ---------------------------------------------------------------------------
     x = result.fields[task.field_name].detach().cpu()
@@ -512,6 +692,8 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         holdout_kind=np.array(packet.holdout_kind),
         slice_axis=np.array(-1 if slice_axis is None else slice_axis),
     )
+    if packet.ok:
+        save_state(workdir, problem, nuisance, spec, x)
     if job.figures and packet.ok and z is not None:
         curve_kind: str | None = None
         curve = None

@@ -12,6 +12,9 @@
   the predictive χ of the held-out entries and costs (:func:`evaluate`);
 * :mod:`.campaign` — tasks × conditions × models × seeds, sharded and resumable, for API and
   external agents (:func:`run_campaign`, :func:`prepare`, :func:`collect`, :func:`report`);
+* :mod:`.transfer` — the transfer test: a run's accepted model on a second recording of the
+  same instrument, its instrument parameters frozen (``collect(out, transfer=True)``);
+* :mod:`.facts` — candidate instrument facts of the real tasks, checked on the recordings;
 * :mod:`.commands` — the command-line entry points.
 
 Example::

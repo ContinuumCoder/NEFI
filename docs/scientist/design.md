@@ -31,6 +31,8 @@ nefi/scientist/
                     #   the job contract (job.json, file names)
   runner.py         # the experiment: builds the problem, inverts, writes evidence, recon and figures
   evidence.py       # EvidencePacket, ResidualStats, score / acceptance / verdict, data statistics, figures
+  screening.py      # residual screening: candidate corrections fitted to a stored residual (§13)
+  mechanisms.py     # tested building blocks a model file may import (§13)
   llm.py            # LLMBackend protocol; Completion, Usage; AnthropicBackend; MockBackend; ReplayBackend
   prompts.py        # system prompt (protocol + nefi cheat sheet), task prompt, stage messages, PROTOCOL.md
   session.py        # Session: the persisted run directory both drivers use; SessionConfig; Outcome
@@ -45,7 +47,9 @@ nefi/scientist/
     human.py        # published methods of the real tasks (FBP, Tikhonov, TV; App. H, PPT, TSR)
     evaluate.py     # metrics against the hidden truth, mechanism rubric, predictive χ
     campaign.py     # tasks × conditions × seeds, sharding, CSV + markdown report
-    commands.py     # make_task / bench / report behind the CLI commands
+    transfer.py     # the transfer test: an accepted model on a second recording (§13)
+    facts.py        # candidate instrument facts of the real tasks, checked on the recordings
+    commands.py     # make_task / bench / report / transfer behind the CLI commands
 ```
 
 Optional dependency: `pip install "nefi[scientist]"` adds `anthropic`. Everything except
@@ -133,11 +137,20 @@ NOISE = "auto"                    # "auto" | "gaussian" | "poisson" | "robust" |
                                   # {"kind": "poisson_gaussian", "gain": g, "read": r}
 REPRESENTATION = "neural"         # "neural" | "hash" | "grid" | "lowrank"
 BUDGET = "default"                # may only lower the task budget
+WARM_START = "v3"                 # optional: start from the stored solution of v3 (§13)
 
 def forward(x, p):                # x: field tensor of task.shape, p: dict name -> 0-d tensor
     ...
     return y_pred                 # must match task.data.y.shape (real; complex allowed)
 ```
+
+Besides torch, math, numpy, nefi and typing, a model file may import the building blocks of
+`nefi.scientist.mechanisms` (`from nefi.scientist.mechanisms import …`, `import
+nefi.scientist.mechanisms as mech` or `from nefi.scientist import mechanisms`;
+`model_spec.MECHANISMS_MODULE`); every other part of `nefi.scientist` stays off limits, statically
+and in the runtime import guard. `WARM_START` is a model id (`"v3"`, `"3"`, `"model_v3"`
+normalize to `"v3"`; `ModelSpec.warm_start`), never the model itself; the session requires it to
+name a registered model at proposal and a successful experiment at run time.
 
 A signal-dependent `NOISE` is a dict of fixed numbers (finite, `>= 0`, not all zero; read off the
 data, not fitted): `affine` means σ = a + b·|y_pred| per entry, `poisson_gaussian` means
@@ -147,18 +160,20 @@ prints it.
 
 `model_spec.validate(source, *, model_id=None) -> ModelSpec` parses the module with `ast` and
 never executes it. It enforces the allow-list (imports from torch, math, numpy, nefi, typing and
-`__future__` only; no relative or star imports; no `exec/eval/compile/open/__import__/getattr/
+`__future__` only, plus `nefi.scientist.mechanisms`; no relative or star imports; no
+`exec/eval/compile/open/__import__/getattr/
 setattr/delattr/globals/locals/vars/input`; no attribute named after a system module
 (`os/sys/subprocess/socket/importlib/shutil/pathlib/...`) or an I/O, compilation or process entry
 point of the allowed libraries (`load`, `save`, `from_file`, `hub`, `compile`, ...); no private or
-dunder attributes except `__init__`; no assignments into imported modules), requires the five
+dunder attributes except `__init__`; no assignments into imported modules), requires the six
 constants to be literals assigned once at top level (defaults `{}`, `"nonnegative"`, `"auto"`,
-`"neural"`; an omitted `BUDGET` means the task budget, a given one can only lower it), checks
+`"neural"`, no warm start; an omitted `BUDGET` means the task budget, a given one can only lower
+it), checks
 `PARAMS` (≤ 12 entries, identifier names, finite `min < max`,
 `min > 0` with `log`, `min <= init <= max`, `init` defaulting to the (geometric) midpoint), parses
 `PRIOR` with the prior DSL, checks `forward(x, p)`, and returns
 `ModelSpec(source, hypothesis, params: dict[str, ParamSpec], prior, noise, representation,
-budget, model_id, warnings)`. Every problem is reported at once with its line number
+budget, model_id, warnings, warm_start)`. Every problem is reported at once with its line number
 (`ModelValidationError.errors`); `check_source` is the non-raising variant.
 
 `NuisanceForward(forward, params)` is the trainable module: each parameter is a raw scalar `h`
@@ -223,9 +238,28 @@ the task budget applies); `device="auto"` is
    as `loss − min + floor` on the log axis — and data against prediction). Data with more than
    two axes get one panel row for each of their first, middle and last slice along the leading
    axis;
-5. exits 0; any exception is captured into `evidence.json["error"]` with a short traceback of the
+5. stores the solution in `state.pt` (`runner.STATE_FILE`: the field's `state_dict`, the final
+   field values `x`, the nuisance estimates in natural units, representation and prior) — what
+   a later `WARM_START` starts from;
+6. exits 0; any exception is captured into `evidence.json["error"]` with a short traceback of the
    model-file frames so the agent can fix the model. A process that dies (timeout, CPU limit,
    signal) gets a synthesized failure packet.
+
+The session may write `options.json` (`runner.OPTIONS_FILE`) next to `job.json`, so
+`sandbox.run` keeps its signature: `{"warm_start": {"model_id", "state", "params"}}` makes
+`runner.warm_start` set every `PARAMS` entry of the same name to the source's estimate (clamped
+into the new bracket) and restore the field when its `state_dict` has the same names and shapes
+and reproduces the stored field to 2 % (`WARM_FIELD_TOL`; otherwise the field starts cold); with
+a restored field the curriculum's annealing is switched off and its learning rate multiplied by
+`WARM_LR_FACTOR = 0.3` and warmed up over the first `min(50, steps/10)` steps
+(`warmup_cosine`), so the fit continues from the stored solution. nefi's noise-floor stop is
+checked on the loss before a step but ends the stage after it; a restored solution that meets
+the floor at once would thus leave one full optimizer step later — enough to shake a field that
+fits the data to the noise level (seen in the first end-to-end runs: χ_fit 1.0 → 12) — so
+`runner.stopped_at_once` restores it exactly. The warm start happens after the data-term
+weighting, so a warm and a cold run of a model minimize the same objective;
+`run.decisions["init"]` records what was restored. `{"budget_override": true}` makes the job
+budget replace a `BUDGET` of the model file (polishing).
 
 The runner never reads `hidden.*`. Evaluation against the truth happens outside, in `bench`.
 
@@ -310,17 +344,24 @@ Scientist(task, backend, config).run() -> Outcome
 
 INSPECT      tool: inspect_data            -> stats, histograms, spectra, thumbnails (images)
 HYPOTHESIZE  tool: propose_model(source)   -> ModelSpec or validation errors (retry ≤ 3)
-EXPERIMENT   tool: run_experiment(model_id)-> EvidencePacket (+ images)
-ANALYZE      the model reads the packet and either calls propose_model again (REVISE) or finish
+EXPERIMENT   tool: run_experiment(model_id | model_ids) -> EvidencePacket(s) (+ images)
+             tool: polish_model(model_id, budget, restarts) -> best run + spread of estimates
+ANALYZE      tool: screen_residual(model_id, candidates) -> ranked corrections (no experiment);
+             the model reads the evidence and either calls propose_model again (REVISE) or finish
 FINISH       tool: finish(model_id, summary, discovered_physics)
 ```
 
 The tools map one-to-one onto the steps of a `Session` (§7a); the loop only holds the
-conversation. Budgets: `max_rounds` (default 6), `max_tokens` (all tokens of the run),
-`max_wall_clock`, `max_turns` (default `4·max_rounds + 12`). When the experiments are spent, or
-the best model is accepted and the last experiment improved the best score by no more than 2 %
-(full evidence only: in `misfit_only` the rule would reveal the withheld evidence), the loop appends a
-request to finish and allows one more turn in which only `finish` is accepted. More than
+conversation. `ToolBox.schemas()` leaves `screen_residual` out of a `misfit_only` session (it
+reads the residual structure and the hold-out). Budgets: `max_rounds` (default 6), `max_tokens`
+(all tokens of the run), `max_wall_clock`, `max_turns` (default `4·max_rounds + 12`). When the
+experiments are spent, or the best model is accepted and the last revision — the last
+experiment, every model of the last call that ran several, or a polish — improved the best score
+by no more than 2 % (full evidence only: in `misfit_only` the rule would reveal the withheld
+evidence), the loop appends a request to finish and allows one more turn in which only `finish`
+is accepted; after a converged request with experiments left, `polish_model` is accepted in that
+turn too, and a polish earns one more turn to finish (`prompts.finish_request(reason,
+polish=True)`). More than
 `max_validation_retries` (3) invalid proposals in a row, three consecutive turns without a tool
 call, a refusal, or an exhausted budget end the run. Stop reasons: `finished`, `converged`,
 `rounds`, `invalid_models`, `no_tool_call`, `refusal`, `token_budget`, `wall_clock`,
@@ -368,8 +409,11 @@ class Outcome:                    # outcome.json; defined in session.py, re-expo
     config: dict; created: str; finished: str | None
     notebook_path: Path; transcript_path: Path
     agent_model: str | None       # model id of the API agent, or the name given to the session
-    active_seconds: float = 0.0   # wall-clock time of the experiments (sandbox start to evidence)
+    active_seconds: float = 0.0   # wall-clock time of the experiments (sandbox start to evidence;
+                                  # a call that ran several models counts once)
     agent_seconds: float | None = None   # the agent's first command to the end of the session
+    polished: dict = {}           # model_id -> polish summary; packets hold a polished model's
+                                  # best polish run, so evaluation uses the polished evidence
     # .best_recon, .chosen_model_id, .evidence_mode, .path(rel), summary(mode=None) (respects the
     # evidence mode), to_dict(), save(), Outcome.load(path_or_run_dir) (older outcome.json files
     # get the two timing fields from session.json / transcript.jsonl)
@@ -379,15 +423,17 @@ The ablations in §9 are config flags, nothing else.
 
 ## 7a. Sessions: the run directory both drivers share
 
-`Session` (session.py) persists one investigation and implements the five steps; `Scientist`
-drives it through a language model, an external coding agent through the
+`Session` (session.py) persists one investigation and implements the steps of the protocol;
+`Scientist` drives it through a language model, an external coding agent through the
 `nefi scientist-session-*` commands, and both produce the same run directory:
 
 ```
 RUN_DIR/ session.json  PROTOCOL.md  task/ (task.yaml, data.npz only)  models/v1.py
-         evidence/v1.json  figures/ (data_*.png, v1_panel.png, ...)  experiments/v1/ (sandbox)
-         drafts/  notebook.md  transcript.jsonl  outcome.json
+         evidence/v1.json  figures/ (data_*.png, v1_panel.png, ...)  experiments/v1/ (sandbox,
+         recon.npz, state.pt, options.json)  drafts/  notebook.md  transcript.jsonl  outcome.json
          evidence/figures_full/ (misfit-only sessions: v1_panel.png, v1_residual_spectrum.png, ...)
+         screens/v1.json (residual screens)  evidence/v3_polished.json, v3_polish.json and
+         experiments/v3_polish/seed{s}/ (a polish)  figures/v3_polished_panel.png, ...
 ```
 
 ```python
@@ -398,6 +444,12 @@ session.inspect() -> dict                         # statistics (+ frames) + figu
 session.propose(source, note=None) -> ProposeResult        # ok, model_id, spec, errors, duplicate_of
 session.experiment(model_id, timeout=None) -> ExperimentResult   # packet, cached; .view(mode);
                                                   # timeout can only lower experiment_timeout
+session.experiments(model_ids, timeout=None, *, parallel=True) -> list[ExperimentResult]
+                                                  # ≤ 3 models, one experiment each; .batch
+session.screen(model_id, candidates=None) -> dict # residual screen (no experiment; screens/)
+session.polish(model_id, *, budget="thorough", restarts=2, timeout=None, parallel=True)
+                                                  # -> PolishResult(packet, summary, cached)
+session.packet(model_id, *, polished=True)        # the polished evidence when there is one
 session.compare(model_ids=None) -> dict           # models (best first), best, best_rule, ...
 session.finish(model_id, summary, physics, *, stop_reason="finished", usage=None,
                agent_model=None) -> Outcome
@@ -593,19 +645,28 @@ nefi scientist-run TASK_DIR [--model M] [--rounds N] [--out ROOT | --run-dir DIR
                    [--no-holdout] [--effort E] [--max-tokens N] [--max-wall-clock S] [-v]
 nefi scientist-make-task NAME --out DIR [--seed]        # generate a benchmark task directory
 nefi scientist-bench [--tasks a,b] [--conditions ...] [--models ...] [--seeds 3] [--shard i/n]
-                     [--max-rounds N] [--mock] [--size default|tiny] [--budget B] [--prepare | --collect]
-                     [--agent-model NAME] --out DIR
+                     [--max-rounds N] [--mock] [--size default|tiny] [--budget B]
+                     [--prepare | --collect [--transfer]] [--agent-model NAME] --out DIR
 nefi scientist-report RESULTS_DIR                        # tables + figures
+nefi scientist-transfer RUN_DIR [--task NAME|DIR] [--out DIR] [--per-scan a,b|all] [--device D]
+                        [--budget B] [--seed S] [--size S] [--timeout S]   # transfer test (§13)
 
 nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S]
                             [--evidence full|misfit_only] [--device D] [--no-holdout] [--timeout S]
                             [--agent-model NAME] [--no-images]
 nefi scientist-session-inspect RUN_DIR
 nefi scientist-session-propose RUN_DIR MODEL_FILE [--note "hypothesis"]
-nefi scientist-session-experiment RUN_DIR v1 [--timeout S]
+nefi scientist-session-experiment RUN_DIR v1 [v2 v3] [--parallel] [--timeout S]
+nefi scientist-session-screen RUN_DIR v1 [--candidates blur,slices,...]
+nefi scientist-session-polish RUN_DIR v3 [--budget thorough] [--restarts 2] [--timeout S]
+                              [--sequential]
 nefi scientist-session-compare RUN_DIR
 nefi scientist-session-finish RUN_DIR v1 --summary "..." --physics "..." [--agent-model NAME]
 ```
+
+The model ids of `session-experiment` are positional (one to three; comma-separated lists are
+split too): a `multiple` positional `Opt` becomes `nargs="+"` in argparse and a `list[str]`
+argument in typer.
 
 `--mock` runs the built-in script and needs neither a key nor the anthropic package; `--script`
 loads a JSON/YAML mock script. The benchmark commands lazily import
@@ -615,14 +676,18 @@ loads a JSON/YAML mock script. The benchmark commands lazily import
 make_task(name: str, out: str, seed=0) -> str
 bench(tasks: list[str] | None, conditions: list[str] | None, models: list[str] | None,
       seeds: int | None, shard: str | None, out: str, max_rounds: int | None, mock: bool,
-      *, size=None, budget=None, prepare=False, collect=False, agent_model=None) -> str
+      *, size=None, budget=None, prepare=False, collect=False, agent_model=None,
+      transfer=False) -> str
 report(results_dir: str) -> str
+transfer_cmd(run_dir: str, task=None, out=None, per_scan=None, device=None, budget=None,
+             seed=None, size=None, timeout=None) -> str   # JSON of transfer.json; per_scan "a,b" | "all"
 ```
 
 (comma-separated options arrive as lists, `None` when not given; the returned text is printed).
 When the module cannot be imported the command prints a clear error and exits 2. The session
-commands print JSON (`compare` adds a markdown table), never prompt or colour their output, are
-idempotent, and exit 0 (success), 1 (rejected model file / failed experiment) or 2 (refused).
+commands print JSON (`compare` and `screen` add a markdown table), never prompt or colour their
+output, are idempotent, and exit 0 (success), 1 (rejected model file / failed experiment /
+every polish run failed) or 2 (refused).
 They print only what the session's evidence mode shows (`Outcome.summary()` follows it).
 `session-init --timeout` sets the wall-clock limit of every experiment and `--no-images` records
 that figures are off; the `--timeout` of `session-experiment` can only lower the limit.
@@ -662,38 +727,161 @@ real-data paragraph of the task prompt and the predictive χ;
 `tests/test_scientist_human_baselines.py` runs every human baseline on small synthetic fan-beam
 scans and a synthetic flash recording, the CG / TV / angular-weight building blocks, the round
 budgets and grid of the campaign, and a campaign of the fixed conditions with its
-`human_baselines` table. Benchmark runs are not tests.
+`human_baselines` table. `tests/test_scientist_transfer.py` covers the transfer test: the
+`per_scan` flags and frozen parameters (they stay put whatever the optimizer does), the
+projector re-aimed at new angles, the walnut's second recording from a synthetic dense scan, the
+prediction-only mode on a synthetic fan-beam scan with views the task never used (through the
+sandboxed prediction step, for a model file and a direct method), a re-inversion that keeps the
+instrument parameter and refits the per-scan one, the result table and columns, and `collect
+--transfer` with `scientist-transfer` on a synthetic campaign.
+`tests/test_scientist_workflow_v2.py` covers workflow v2 (§13): screening ranks a planted global
+gain and offset, a Gaussian blur (and its width), a per-frame drift on held-out frames (in the
+basis of `per_slice_drift`), a sub-pixel shift and a Beer–Lambert map first, names nothing on
+white noise, and survives NaNs, masks and a per-entry σ; the mechanism blocks (values, bounds,
+gradients, mass conservation, the FFT path, padding modes); the allow-list (`from
+nefi.scientist.mechanisms import …` passes, the rest of the package does not, `WARM_START`
+validation) and a model file using the blocks; parallel experiments (concurrent, one experiment
+each, refused as a whole, cached on repeat, the GPU fallback of `parallel_plan`), the API tool
+with a list, screening and polishing through the commands and the API, the loop's polish after
+convergence, a misfit-only session (no screen, nothing withheld printed), and warm starts through
+the real runner (the restored field continues from the source's loss; a different
+representation restores only the parameters) with their refusals. Benchmark runs are not tests.
 
 ## 13. Workflow v2: finding forward models beyond the hand-built ones
 
 The first campaigns showed that one experiment per revision, a single global noise level and a
 fixed step budget leave two gaps: agents explore mechanisms one at a time and greedily, and they
 stop where the optimizer stops rather than where the physics does. Workflow v2 adds, within the
-same contract:
+same contract (implemented; each step is a tool of the API loop and a `scientist-session-*`
+command, logged in the notebook and the transcript like the others):
 
-- **Residual screening without an experiment.** `screen_residual(model_id, candidates)` fits
-  candidate correction families to the residual of a finished experiment by linear least squares
-  (per-view or per-frame gains and offsets, polynomials in the prediction, separable convolution
-  kernels, scatter-like wide kernels, angular or temporal drifts, support masks) and reports the
-  misfit each would remove. The agent ranks mechanisms before spending an experiment; the ranking
-  is evidence, not a model.
-- **Mechanism atlas.** The protocol lists the standard non-idealities of each instrument family
-  (detector response, open-beam drift, dark level, beam hardening, scatter, geometry calibration,
-  afterglow; camera gain/offset/pattern, emissivity, flash duration and non-uniformity, convection,
-  reflections, lateral losses) with their residual signatures, so recall does not depend on the
-  model's memory of the day.
-- **Mechanism blocks.** `nefi.scientist.mechanisms` offers tested building blocks (bounded
-  polynomial response, per-slice drift with few coefficients, separable Gaussian blur, scatter
-  kernel, support mask, affine noise) so a model file composes physics instead of re-deriving code;
-  the hypothesis stays the agent's.
-- **Candidates in parallel.** A revision may propose up to three models that differ in one
-  mechanism each; they run concurrently on the GPU and count as three experiments, so breadth no
-  longer costs wall-clock time.
-- **Warm starts and polishing.** A model file may declare `WARM_START = "v3"` to start the field
-  and the shared nuisance parameters from a previous experiment; after the last revision the
-  session polishes the chosen model with a longer budget and two restarts and reports the spread of
-  the nuisance estimates as their uncertainty.
-- **Transfer test.** For instruments with a second recording (a different scan of the same
-  scanner, another sequence of the same camera), the accepted instrument model, with its nuisance
-  values frozen, is applied to the second recording; the predictive χ there is the discovery
-  metric: a model of the instrument transfers, a model of the data does not.
+- **Residual screening without an experiment** (implemented: `screening.py`;
+  `nefi scientist-session-screen RUN_DIR vK [--candidates blur,slices,…]`, tool
+  `screen_residual(model_id, candidates)`, `Session.screen`). The stored residual, prediction,
+  masks and σ of an experiment (`recon.npz`) are fitted by weighted linear least squares (weights
+  1/σ² of the experiment's noise model, NaN- and mask-safe, closed form, well under a second on
+  task-sized data) with the field fixed, one family at a time: `gain_offset`; `poly2`, `poly3`
+  (a response polynomial, reported for `affine_response(bounded_polynomial(…))`);
+  `slices_axis{a}` (a gain and an offset per slice along every axis — views, frames, rows,
+  detector bins; slices without signal get an offset only, held-out slices interpolated
+  coefficients); `drift_poly`, `drift_fourier` (gain and offset drifting along the slice axis,
+  in the basis of `per_slice_drift`); `blur` and `blur_last` (`α·(G_σ ∗ p − p)` over the image
+  axes or the last axis, σ = 0.5 … 3 px chosen on the fitted entries); `scatter` (a wide
+  Gaussian halo, 1/16 … 1/4 of the image); `offset_surface`, `gain_surface` (degree-2 surfaces);
+  `shift`, `shift_drift` (first-order sub-pixel shifts, constant or drifting with the slice
+  index); `lag` (a fraction of the previous slices); `support_hull`, `support_rows`,
+  `support_radius` (the prediction outside the object's convex hull, its extent along each line,
+  or a band around the centre of the last axis — for projections the reconstruction disc —
+  rescaled); and
+  `beer_lambert` (an exponential or logarithmic map between prediction and data, the dark level
+  on a grid). Every candidate includes a global offset. Reported per candidate: the share of the
+  residual energy removed on the fitted and on the held-out entries (coefficients fitted without
+  the latter: the honest number), its noise `holdout_se = 2·sqrt(k / (n_fit·n_hold)) / χ_hold`
+  (the cross term of the coefficients' noise with the held-out residual), the chance level
+  `k / n_fit`, χ after the correction, the share of the removable misfit (`1 − 1/χ²`), the
+  coefficients in natural units and a one-line summary. The ranking subtracts `holdout_se` and
+  0.01 % per coefficient from the held-out share (without a hold-out: the fitted share minus the
+  chance level), so a flexible family must beat a simple one by more than it can by chance;
+  `best` is named only above 1 %. When the fitted residual is near the noise level (χ_fit ≤ 1.15)
+  and the held-out one is not (χ_holdout ≥ max(1.25, 1.3·χ_fit)), the result carries a `warning`:
+  the field has absorbed the missing physics on the fitted entries, where the coefficients are
+  fitted, so the screen under-states it (a missing blur on a free field is the typical case, as
+  the first end-to-end runs showed). The result is stored in `screens/` and repeated on request;
+  it uses no experiment, and a `misfit_only` session refuses it (it reads the residual structure
+  and the hold-out). The caution travels with every result: a screen is evidence, not a model.
+- **Mechanism atlas** (implemented: `prompts.ATLAS`, rendered into the system prompt and
+  `PROTOCOL.md`, and in `agent_protocol.md`). Per instrument family — X-ray CT, optical and
+  fluorescence cameras, thermography, in-line holography, NV sensing — the standard
+  non-idealities with their residual signature, the screening candidates that test them and the
+  block or parameter that models them. Generic: no task, dataset or value is named
+  (`tests/test_scientist_workflow_v2.py` checks that every candidate and block it names exists).
+- **Mechanism blocks** (implemented: `mechanisms.py`, importable by model files —
+  `model_spec.MECHANISMS_MODULE`). `affine_response`, `bounded_polynomial`, `per_slice_drift`
+  (with `drift_basis`), `separable_gaussian_blur`, `scatter_kernel` (FFT above 64 taps),
+  `support_mask`, `saturation`, `beer_lambert`, and the noise helpers `affine_noise`,
+  `poisson_gaussian_noise`, `affine_noise_from_levels`, `poisson_gaussian_from_levels`
+  (`inspect` reports the fitted `NOISE` dicts as `noise.by_level_fits`). All differentiable,
+  device- and dtype-following, with deterministic padding (slicing, not CUDA's replication pad);
+  the cheat sheet lists them in a table (`prompts.BLOCK_TABLE`).
+- **Candidates in parallel** (implemented: `nefi scientist-session-experiment RUN_DIR v4 v5 v6
+  --parallel`, tool `run_experiment(model_ids=[…])`, `Session.experiments`). Up to three models
+  per call, one experiment each, in separate sandbox subprocesses on threads that only wait;
+  `parallel_plan` runs as many at a time as the free GPU memory (`nvidia-smi`, honouring
+  `CUDA_VISIBLE_DEVICES`; no CUDA context in the session process) holds at 1.3 × the largest
+  peak memory of the session's experiments plus 800 MB (2.5 GB before the first), so a busy GPU
+  falls back to one at a time; on the CPU one per 8 cores. The call is refused as a whole when it
+  asks for more experiments than are left, and the batch (`id`, `slots`, `reason`, `seconds`)
+  is recorded in each entry, the transcript (`experiment_batch`) and the notebook; a batch's
+  wall-clock time counts once in `active_seconds`, and `converged` treats a batch as one
+  revision.
+- **Warm starts and polishing** (implemented). `WARM_START = "v3"` (§4, §5): the runner stores
+  `state.pt` after every successful experiment, and the session passes the source's state (the
+  polished run when the source was polished) and estimates in `options.json`; refused before
+  anything runs when the source has not run successfully or runs in the same call.
+  `nefi scientist-session-polish RUN_DIR vK [--budget thorough] [--restarts 2] [--timeout S]
+  [--sequential]`, tool `polish_model(model_id, budget, restarts)`, `Session.polish`: one
+  experiment that reruns a model that ran successfully with the longer budget (the model's
+  `BUDGET` does not apply; each run's wall-clock limit grows with the step ratio) from the
+  session seed and `restarts` more (the first run keeps `WARM_START`, the restarts start cold,
+  so the spread measures the optimization path), concurrently as above. The best run (the
+  session's ranking) becomes the model's evidence (`evidence/vK_polished.json`; `Session.packet`,
+  `packets`, `compare`, the status lines and `Outcome.packets` use it, so `finish` and the
+  benchmark evaluate the polished reconstruction), and `evidence/vK_polish.json` holds every run,
+  the mean, standard deviation (the uncertainty), minimum and maximum of each estimate and the
+  evidence before polishing (`Outcome.polished`; `Outcome.summary` adds `params_std` for the
+  chosen model). One polish per model; a repeated call returns it.
+- **Transfer test** (implemented: `bench/transfer.py`; `nefi scientist-bench --collect
+  --transfer --out DIR` for every finished run of a campaign, `nefi scientist-transfer RUN_DIR`
+  for one). For instruments with a second recording (a different scan of the same scanner,
+  another sequence of the same camera), the accepted instrument model, with its nuisance values
+  frozen, is applied to the second recording; the predictive χ there is the discovery metric: a
+  model of the instrument transfers, a model of the data does not.
+
+  A `PARAMS` entry may carry `"per_scan": True` for a quantity that legitimately changes between
+  recordings (open-beam level, drift coefficients, ambient offset, flash amplitude, a time
+  offset). Every other parameter is an instrument parameter and is frozen at its fitted value:
+  the transfer file gives it the box `value ± 10⁻⁶ × bracket` (in log space for `log: true`)
+  with `init = value` (`transfer.freeze_params`); per-scan parameters keep their bracket and
+  start at their fitted value. Constants of the file stay as written (values read off the
+  first recording do not follow the second), `WARM_START` is dropped, and a CT file's
+  `FanBeamOperator` calls are re-aimed at the second recording's angles
+  (`transfer.set_fanbeam_angles`: the `angles_deg=` / `angles=` / positional angle argument of
+  every constructor call, aliases followed). Two modes:
+
+  * `reinvert`: the field is inverted again on the second recording through the sandboxed
+    runner with the frozen file (the task's budget); reported are `transfer_chi`, the predictive
+    χ of the second recording's held-out slices with its own data-derived σ
+    (`evaluate.reference_sigma`), and its labels (`transfer_psnr` / `transfer_ssim` against the
+    dense-scan reference for CT, `transfer_iou` / `transfer_dice` / defects found against the
+    second sequence's mask for PVC), plus the frozen and the refitted values;
+  * `predict`: no new fit. The field and every parameter fitted on the task predict views of
+    the same scan that the task never used: the file is re-aimed at their angles and its
+    forward evaluated in a sandboxed process (`python -m nefi.scientist.bench.transfer
+    WORKDIR`: the static allow-list first, the runner's minimal environment, process group,
+    CPU-time and file-size limits, wall-clock timeout, restricted builtins and import guard);
+    `transfer_chi` uses the task's σ.
+
+  | task | mode | second recording (`transfer.SECOND_RECORDINGS`, built by `tasks.py`) |
+  |---|---|---|
+  | `real_walnut_ct` | reinvert | the dataset's separate 1200-projection scan of the same slice (`sinogram1200`, in the angular frame of `sinogram120`): views 5, 15, …, 1195 (scanner angles 1.5 + 3k°, half a task step from every task view), binned like the task, the task's hold-out; reference: its FBP1200 (`tasks.walnut_second_recording`) |
+  | `real_lotus_ct` | predict | the 240 projections of the 360-projection scan that the task never uses (views 3k + 1 and 3k + 2), binned like the task (`tasks.lotus_unused_views`) |
+  | `real_pvc_thermography` | reinvert | PVC-Infrared sequence Z_014: the same camera, flash and plate type, 18 other holes; the task's window, binning and frame times (`tasks.pvc_second_recording`) |
+
+  The fixed conditions are re-applied by their own rules: the literal model, the reference and
+  App. H are the files the task generator writes for the second recording (the walnut
+  reference reads the open-beam level of every projection off that scan's outer bins), with
+  the reference's and App. H's instrument parameters frozen at their fitted values (PVC
+  per-scan: `gain`, `flash_delay_s`, `offset` of the reference, `gain`, `offset` of App. H;
+  walnut reference: none); the direct published methods run again on the second recording, and
+  in `predict` mode their reconstruction is projected at the new angles by the nominal
+  projector. `collect(out, transfer=True)` (`campaign.run_transfers`) writes
+  `<run>/transfer/transfer.json` next to each `result.json` (redone when the result is newer),
+  caches the second recordings in `OUT/_hidden/<task>/transfer_seed<k>/`, adds the columns
+  `transfer_mode`, `transfer_chi`, `transfer_rmse`, `transfer_chi_fit`, `transfer_psnr`,
+  `transfer_ssim`, `transfer_iou`, `transfer_dice`, `transfer_defects_detected`,
+  `transfer_defects_total`, `transfer_per_scan` and `transfer_error` to `results.csv` and a
+  "Transfer to a second recording" table to `report.md` (`campaign.transfer_table`).
+  `bench/facts.py` (`python -m nefi.scientist.bench.facts --out DIR`) checks candidate
+  instrument facts on the raw recordings: the walnut scanner's open-beam drift and steps in both
+  scans, the first frames after the flash in all PVC sequences and whether a scatter kernel
+  improves the lotus prediction of the unused projections.

@@ -2986,7 +2986,7 @@ _FAN_OPERATOR = """
 N = $n
 FANBEAM = nefi.physics.fanbeam.FanBeamOperator(
     nefi.Domain.from_spacing((N, N), $pixel),
-    angles_deg=[$step * k for k in range($views)],
+    angles_deg=$angles,
     fod=$fod,
     fdd=$fdd,
     n_det=$n_det,
@@ -3160,24 +3160,35 @@ def _tuple_lines(vals: Sequence[float], per_line: int = 8, digits: int = 6) -> s
 
 
 def _ct_values(c: Mapping[str, Any], n: int, views: int, n_det: int) -> dict[str, Any]:
-    """Geometry of a real CT task: numbers and the source text of the projector's arguments."""
+    """Geometry of a real CT task: numbers and the source text of the projector's arguments.
+
+    ``angle_offset_deg`` (scanner degrees, default 0) is the scanner angle of the first view: a
+    second recording whose views sit between the task's (:func:`walnut_second_recording`)."""
     fod, fdd = float(c["fod"]), float(c["fdd"])
     pitch = round(int(c["bin"]) * float(c["pixel_mm"]), 9)
     stride = int(c.get("view_stride", 1))
     step = float(c["sign"]) * float(c.get("step_deg", 360.0 / int(c.get("full_views", views))))
     step *= stride
+    start = float(c["sign"]) * float(c.get("angle_offset_deg", 0.0))
     pixel_expr = f"{_num(pitch)} * {_num(fod)} / {_num(fdd)}"
+    if start == 0.0:
+        angles_expr = f"[{_num(step)} * k for k in range({views})]"
+    else:
+        sign = "-" if step < 0 else "+"
+        angles_expr = f"[{_num(start)} {sign} {_num(abs(step))} * k for k in range({views})]"
     return {
         "fod": fod,
         "fdd": fdd,
         "pitch": pitch,
         "pixel": pitch * fod / fdd,
         "step": step,
-        "angles": [step * k + 0.0 for k in range(views)],
+        "start": start,
+        "angles": [start + step * k + 0.0 for k in range(views)],
         "src": {
             "n": str(n),
             "pixel": pixel_expr,
             "step": _num(step),
+            "angles": angles_expr,
             "views": str(views),
             "fod": _num(fod),
             "fdd": _num(fdd),
@@ -3204,7 +3215,7 @@ def _ct_example(v: Mapping[str, Any], n: int, views: int, n_det: int) -> tuple[s
     make = (
         "FANBEAM = nefi.physics.fanbeam.FanBeamOperator("
         f"nefi.Domain.from_spacing(({n}, {n}), {s['pixel']}), "
-        f"angles_deg=[{s['step']} * k for k in range({views})], fod={s['fod']}, "
+        f"angles_deg={s['angles']}, fod={s['fod']}, "
         f"fdd={s['fdd']}, n_det={n_det}, det_pitch={s['pitch']})"
     )
     return _code_example(
@@ -3617,12 +3628,185 @@ def real_lotus_ct(seed: int, size: str) -> TaskBundle:
     return lotus_task_from_arrays(load_lotus(), seed, size)
 
 
+# =============================================================================================
+# 11. second recordings of the real instruments (the transfer test, ``transfer.py``)
+# =============================================================================================
+#: The second recordings of the real tasks: data the task never shows, recorded by the same
+#: instrument, prepared like the task's data.
+#:
+#: * ``walnut``: the dataset's separate 1200-projection scan of the same slice
+#:   (``FullSizeSinograms.mat``, ``sinogram1200``, 0.3 degrees apart, in the angular frame of
+#:   ``sinogram120``: after a per-projection flat field, view ``10 k`` matches task view ``k``
+#:   to a correlation of 0.9992). Views ``start, start + stride, ...`` (5, 15, ..., 1195: scanner
+#:   angles 1.5 + 3 k degrees, half a task step from every task view), binned like the task;
+#:   its own open-beam levels (the tube output of that scan) and the task's hold-out pattern.
+#: * ``lotus``: the 240 projections of the 360-projection scan that the task never uses
+#:   (offsets 1 and 2 of every third view: 1 and 2 degrees after the task's views), binned like
+#:   the task; the same scan, so a model predicts them without any new fit.
+#: * ``pvc``: another PVC-Infrared sequence of the same camera, flash and plate type (5 mm PVC,
+#:   the same window, binning and frame times), with other holes in other places: Z_014 (18
+#:   holes in the window, 15 of them on the data grid, 13 % of the data pixels).
+REAL_SECOND: dict[str, dict[str, Any]] = {
+    "walnut": {
+        "file": "FullSizeSinograms.mat",
+        "variable": "sinogram1200",
+        "stride": 10,
+        "start": 5,
+    },
+    "lotus": {"offsets": (1, 2)},
+    "pvc": {"sequence": "Z_014"},
+}
+
+
+def load_walnut_dense(root: str | Path | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """The walnut's 1200-projection scan ``(2296, 1200)`` (raw readings, 0.3 degrees apart) and
+    the dataset's reconstruction of it, ``FBP1200`` ``(2296, 2296)``, from ``root`` (default
+    ``$NEFI_DATA/fips/walnut``)."""
+    from scipy.io import loadmat
+
+    s = REAL_SECOND["walnut"]
+    base = Path(root) if root is not None else data_root(*REAL_CT["walnut"]["path"])
+    out = []
+    for fname, var in ((s["file"], s["variable"]), ("GroundTruthReconstruction.mat", "FBP1200")):
+        p = base / fname
+        if not p.is_file():
+            raise ConfigError(f"{p} is missing (the walnut's second recording needs {var})")
+        out.append(np.asarray(loadmat(p, variable_names=[var])[var], dtype=np.float64))
+    return out[0], out[1]
+
+
+def walnut_second_recording(
+    seed: int = 0,
+    size: str = "default",
+    *,
+    raw: Any = None,
+    reference: Any = None,
+    root: str | Path | None = None,
+    stride: int | None = None,
+    start: int | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> TaskBundle:
+    """The walnut's second recording as a task: views ``start, start + stride, ...`` of the dense
+    scan (default ``REAL_SECOND["walnut"]``: views 5, 15, ..., 1195 of ``sinogram1200``, scanner
+    angles 1.5 + 3 k degrees), built by :func:`walnut_task_from_arrays` with the first view's
+    angle as ``angle_offset_deg``: the same bins, grid, brief and hold-out as the task, the dense
+    scan's own reconstruction as the reference, and literal / reference model files written for
+    this recording (the reference reads the open-beam level of every projection off this
+    scan's outer bins).
+
+    Args:
+        seed, size: as for the task.
+        raw: ``(pixels, views)`` dense readings over a full turn (default: ``sinogram1200``).
+        reference: the dense scan's reconstruction (default: ``FBP1200``).
+        root: directory of the walnut files.
+        stride, start: which dense views (default ``REAL_SECOND["walnut"]``).
+        overrides: replace entries of ``REAL_CT["walnut"]`` (tests).
+    """
+    s = REAL_SECOND["walnut"]
+    if raw is None or reference is None:
+        raw_d, ref_d = load_walnut_dense(root)
+        raw = raw_d if raw is None else raw
+        reference = ref_d if reference is None else reference
+    dense = np.asarray(raw, dtype=np.float64)
+    full = dense.shape[1]
+    k = int(s["stride"] if stride is None else stride)
+    j0 = int(s["start"] if start is None else start)
+    if not (k >= 1 and 0 <= j0 < k and full % k == 0):
+        raise ConfigError(f"views {j0}::{k} do not sample a {full}-view scan evenly")
+    step_deg, offset_deg = 360.0 / full * k, 360.0 / full * j0
+    b = walnut_task_from_arrays(
+        dense[:, j0::k],
+        reference,
+        seed,
+        size,
+        overrides={**dict(overrides or {}), "step_deg": step_deg, "angle_offset_deg": offset_deg},
+    )
+    text = (
+        f"the walnut's separate {full}-projection scan: views {j0}, {j0 + k}, ..., "
+        f"{full - k + j0} (scanner angles {offset_deg:g} + {step_deg:g} k degrees, between the "
+        "task's views), binned like the task"
+    )
+    b.meta["recording"] = text
+    b.hidden_extra["recording"] = text
+    return b
+
+
+def lotus_unused_views(
+    sino: Any = None,
+    size: str = "default",
+    *,
+    root: str | Path | None = None,
+    offsets: Sequence[int] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The projections of the lotus scan the task never uses, binned like the task: for every
+    offset ``o`` (default 1 and 2) the views ``o, o + view_stride, ...`` of the first
+    ``full_views``, i.e. ``o`` degrees after the task's views.
+
+    Returns:
+        ``{"data": (offsets, views, bins) float64, "angles_deg": [[...] per offset] (projector
+        convention), "views": [[...]], "offsets": [...], "recording": text}``.
+    """
+    c = _ct_config("lotus", size, overrides)
+    s = load_lotus(root) if sino is None else np.asarray(sino, dtype=np.float64)
+    full, stride = int(c["full_views"]), int(c["view_stride"])
+    if s.shape[1] < full:
+        raise ConfigError(f"need {full} projections (one turn), got {s.shape[1]}")
+    offs = tuple(range(1, stride)) if offsets is None else tuple(int(o) for o in offsets)
+    if not offs or any(not 0 < o < stride for o in offs):
+        raise ConfigError(f"offsets must lie between 1 and {stride - 1}, got {offs}")
+    per_view = 360.0 / full
+    data, angles, views = [], [], []
+    for o in offs:
+        idx = list(range(o, full, stride))
+        data.append(_bin_detector(s[:, o:full:stride], int(c["bin"])))
+        angles.append([float(c["sign"]) * per_view * j + 0.0 for j in idx])
+        views.append(idx)
+    n_views = sum(len(v) for v in views)
+    return {
+        "data": np.stack(data),
+        "angles_deg": angles,
+        "views": views,
+        "offsets": list(offs),
+        "recording": (
+            f"the {n_views} projections of the {full}-projection lotus scan the task never "
+            f"uses (views {', '.join(f'{o} + {stride} k' for o in offs)}: "
+            f"{', '.join(f'{o * per_view:g}' for o in offs)} degrees after the task's views), "
+            "binned like the task"
+        ),
+    }
+
+
+def pvc_second_recording(
+    seed: int = 0,
+    size: str = "default",
+    *,
+    sequence: str | None = None,
+    root: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> TaskBundle:
+    """Another PVC-Infrared sequence of the same camera and plate type (default
+    ``REAL_SECOND["pvc"]["sequence"]``, Z_014) as a task: the task's window, binning and frame
+    times (:func:`pvc_bundle`), its own defect mask, and model files written for this
+    recording (starting values read off its cold image and first frame)."""
+    seq = str(sequence or REAL_SECOND["pvc"]["sequence"])
+    b = pvc_bundle(seq, seed, size, root=root, overrides=overrides)
+    text = (
+        f"PVC-Infrared sequence {seq}: the same camera, flash and plate type, other holes, the "
+        "task's window, binning and frame times"
+    )
+    b.meta["recording"] = text
+    b.hidden_extra["recording"] = text
+    return b
+
+
 __all__ = [
     "DATA_ENV",
     "PUBLIC_NAMES",
     "REAL_CT",
     "REAL_CT_FILES",
     "REAL_CT_HOLDOUT",
+    "REAL_SECOND",
     "REAL_TASK_NAMES",
     "SIZES",
     "TASK_NAMES",
@@ -3632,10 +3816,14 @@ __all__ = [
     "generate",
     "load_lotus",
     "load_walnut",
+    "load_walnut_dense",
     "lotus_reference",
     "lotus_task_from_arrays",
+    "lotus_unused_views",
     "make_task",
+    "pvc_second_recording",
     "register_task",
     "task_names",
+    "walnut_second_recording",
     "walnut_task_from_arrays",
 ]

@@ -405,6 +405,24 @@ def ct_setup(task: Task, device: str | torch.device = "auto") -> CTSetup:
     )
 
 
+def ct_predict_at(
+    task: Task, field: Any, angles_deg: Any, device: str | torch.device = "auto"
+) -> np.ndarray:
+    """What a reconstruction predicts for projections at ``angles_deg`` (degrees, projector
+    convention) through the nominal projector of the brief: readings as ``I0 · exp(−A μ)``
+    with the task's ``I0`` (:func:`ct_setup`), exported projections as ``A μ``. The transfer
+    test's prediction of views a method never saw.
+
+    Example::
+
+        pred = ct_predict_at(task, recon["field"], [-1.0 - 3.0 * k for k in range(120)])
+    """
+    setup = ct_setup(task, device)
+    setup.angles_deg = [float(a) for a in angles_deg]
+    mu = torch.as_tensor(np.asarray(field, dtype=np.float32))
+    return setup.predict(mu)
+
+
 def angular_weights(angles_rad: Any) -> np.ndarray:
     """Trapezoidal weights of view angles on a full turn: half the angular distance to the two
     neighbouring views (sum 2π); equal to 2π / V for an evenly spaced scan.
@@ -926,6 +944,7 @@ __all__ = [
     "angular_weights",
     "cg_tikhonov",
     "ct_fbp",
+    "ct_predict_at",
     "ct_setup",
     "ct_tv",
     "definitions_table",

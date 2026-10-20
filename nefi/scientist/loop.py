@@ -6,13 +6,18 @@ Session` through a tool-using language model::
     INSPECT      inspect_data               statistics, noise, spectrum, thumbnails
     HYPOTHESIZE  propose_model(source)      validated model file (retries on errors)
     EXPERIMENT   run_experiment(model_id)   inversion with hold-out -> evidence packet
-    ANALYZE      the model reads the packet and revises (back to HYPOTHESIZE) or finishes
+                 run_experiment(model_ids)  up to three models in one call (concurrently)
+                 polish_model(model_id)     longer budget, several seeds -> uncertainty
+    ANALYZE      the model reads the packet, screens the residual (screen_residual, free) and
+                 revises (back to HYPOTHESIZE) or finishes
     FINISH       finish(model_id, summary, discovered_physics)
 
 It stops when the agent finishes, when ``max_rounds`` experiments are spent or the best model is
 accepted and the last revision improved the score by no more than 2 % (the agent is then asked to
-finish, with one more turn), after more than ``max_validation_retries`` invalid proposals in a
-row, or when the token / wall-clock / turn budgets run out. The conversation is append-only (the
+finish, with one more turn; when experiments are left it may polish the chosen model in that
+turn and then gets one more turn to finish), after more than ``max_validation_retries`` invalid
+proposals in a row, or when the token / wall-clock / turn budgets run out. The conversation is
+append-only (the
 system prompt and tool definitions never change, assistant turns are kept verbatim), every step
 is recorded in the session's notebook and transcript, and the run directory is the same as an
 external agent's. After every tool round a status line names the experiments used and the best
@@ -50,6 +55,8 @@ STAGES = {
     "inspect_data": "INSPECT",
     "propose_model": "HYPOTHESIZE",
     "run_experiment": "EXPERIMENT",
+    "polish_model": "EXPERIMENT",
+    "screen_residual": "ANALYZE",
     "compare_models": "ANALYZE",
     "finish": "FINISH",
 }
@@ -191,6 +198,7 @@ class Scientist:
         t0 = time.time()
         max_turns = cfg.max_turns or (4 * cfg.max_rounds + 12)
         finalize: str | None = None
+        polished_late = False  # a polish was run after the request to finish
         no_tool = 0
         stage = "START"
 
@@ -241,7 +249,9 @@ class Scientist:
                 continue
             no_tool = 0
             blocks: list[dict[str, Any]] = []
-            finished = ran = False
+            finished = ran = polished = False
+            # after a converged request to finish, one polish of the chosen model is welcome
+            late_polish = finalize == "converged" and not polished_late and session.rounds_left > 0
             for call in c.tool_calls:
                 session.transcript.log(
                     "tool_call", turn=turn, call_id=call.id, name=call.name, input=call.input
@@ -255,9 +265,11 @@ class Scientist:
                     r = tools.handle(
                         call,
                         finish_only=finalize is not None,
+                        allow=("polish_model",) if late_polish and not polished else (),
                         stop_reason=finalize or "finished",
                         usage=self.usage,
                     )
+                    polished = polished or (call.name == "polish_model" and r.experiment)
                 session.transcript.log(
                     "tool_result",
                     turn=turn,
@@ -276,8 +288,16 @@ class Scientist:
                         enter("ANALYZE", turn)
             if finished:
                 return finalize or "finished"
-            if finalize:
+            if finalize and not (late_polish and polished):
                 return finalize
+            if finalize:  # the chosen model was polished: one more turn to finish
+                polished_late = True
+                blocks.append({"type": "text", "text": session.status_line()})
+                blocks.append(
+                    {"type": "text", "text": prompts.finish_request(prompts.polished_reason())}
+                )
+                self.messages.append({"role": "user", "content": blocks})
+                continue
             if session.consecutive_invalid > cfg.max_validation_retries:
                 return "invalid_models"
             reason = None
@@ -287,7 +307,10 @@ class Scientist:
                 finalize, reason = "converged", prompts.converged_reason()
             blocks.append({"type": "text", "text": session.status_line()})
             if reason:
-                blocks.append({"type": "text", "text": prompts.finish_request(reason)})
+                polish = finalize == "converged" and session.rounds_left > 0
+                blocks.append(
+                    {"type": "text", "text": prompts.finish_request(reason, polish=polish)}
+                )
             self.messages.append({"role": "user", "content": blocks})
         return "max_turns"
 

@@ -8,15 +8,20 @@
     nefi scientist-make-task NAME --out DIR [--seed S]
     nefi scientist-bench [--tasks a,b] [--conditions …] [--models …] [--seeds 3]
                          [--shard i/n] [--max-rounds N] [--mock] [--size default|tiny] [--budget B]
-                         [--prepare | --collect] [--agent-model NAME] --out DIR
+                         [--prepare | --collect [--transfer]] [--agent-model NAME] --out DIR
     nefi scientist-report RESULTS_DIR
+    nefi scientist-transfer RUN_DIR [--task NAME|DIR] [--out DIR] [--per-scan a,b|all]
+                            [--device D] [--budget B] [--seed S] [--size S] [--timeout S]
 
     nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S]
                                 [--evidence full|misfit_only] [--no-images] [--timeout S]
                                 [--agent-model NAME]
     nefi scientist-session-inspect RUN_DIR
     nefi scientist-session-propose RUN_DIR MODEL_FILE [--note "hypothesis"]
-    nefi scientist-session-experiment RUN_DIR v1 [--timeout S]
+    nefi scientist-session-experiment RUN_DIR v1 [v2 v3] [--parallel] [--timeout S]
+    nefi scientist-session-screen RUN_DIR v1 [--candidates blur,slices,...]
+    nefi scientist-session-polish RUN_DIR v3 [--budget thorough] [--restarts 2] [--timeout S]
+                                  [--sequential]
     nefi scientist-session-compare RUN_DIR
     nefi scientist-session-finish RUN_DIR v1 --summary "…" --physics "…" [--agent-model NAME]
 
@@ -37,7 +42,14 @@ from typing import Any
 from .llm import DEFAULT_MODEL, make_backend
 from .loop import Scientist, ScientistConfig
 from .notebook import markdown_table
-from .session import SESSION_FILE, Session, SessionConfig, compare_markdown
+from .session import (
+    POLISH_BUDGET,
+    POLISH_RESTARTS,
+    SESSION_FILE,
+    Session,
+    SessionConfig,
+    compare_markdown,
+)
 from .task import Task
 
 
@@ -175,12 +187,15 @@ def cmd_bench(
     prepare: bool = False,
     collect: bool = False,
     agent_model: str | None = None,
+    transfer: bool = False,
 ) -> int:
     """Run the benchmark grid (tasks × conditions × models × seeds); ``prepare`` writes run
-    directories for external agents instead, ``collect`` gathers their outcomes into a report."""
+    directories for external agents instead, ``collect`` gathers their outcomes into a report,
+    ``transfer`` adds the transfer test of every finished run of a real task."""
     commands = _bench_commands()
     if commands is None:
         return 2
+    extra = {"transfer": True} if transfer else {}
     text = commands.bench(
         _split(tasks),
         _split(conditions),
@@ -195,8 +210,40 @@ def cmd_bench(
         prepare=bool(prepare),
         collect=bool(collect),
         agent_model=agent_model,
+        **extra,
     )
     print(text)
+    return 0
+
+
+def cmd_transfer(
+    run_dir: str,
+    task: str | None = None,
+    out: str | None = None,
+    per_scan: str | None = None,
+    device: str | None = None,
+    budget: str | None = None,
+    seed: int | None = None,
+    size: str | None = None,
+    timeout: float | None = None,
+) -> int:
+    """The transfer test of one finished run on a second recording of its instrument (JSON)."""
+    commands = _bench_commands()
+    if commands is None:
+        return 2
+    print(
+        commands.transfer_cmd(
+            run_dir,
+            task=task,
+            out=out,
+            per_scan=per_scan,
+            device=device,
+            budget=_str_or_int(budget),
+            seed=seed,
+            size=_str_or_int(size),
+            timeout=timeout,
+        )
+    )
     return 0
 
 
@@ -280,10 +327,70 @@ def cmd_session_propose(run_dir: str, model_file: str, note: str | None = None) 
     return 0 if res.ok else 1
 
 
-def cmd_session_experiment(run_dir: str, model_id: str, timeout: float | None = None) -> int:
-    """Run a registered model and print its evidence; exit code 1 when the model failed."""
+def _model_ids(model_ids: Any) -> list[str]:
+    """Model ids from the command line: several arguments, comma-separated lists or both."""
+    raw = [model_ids] if isinstance(model_ids, str) else list(model_ids or [])
+    return [p for item in raw for p in str(item).replace(",", " ").split() if p]
+
+
+def cmd_session_experiment(
+    run_dir: str,
+    model_ids: Any,
+    timeout: float | None = None,
+    parallel: bool = False,
+) -> int:
+    """Run registered models (up to three, each one experiment; concurrently with
+    ``parallel``) and print their evidence; exit code 1 when a model failed."""
     s = Session.open(run_dir)
-    res = s.experiment(model_id, timeout=timeout)
+    ids = _model_ids(model_ids)
+    mode = s.config.evidence
+    if len(ids) == 1:
+        res = s.experiment(ids[0], timeout=timeout)
+        v = res.view(mode, absolute=True)
+        v["status"] = s.status_line()
+        _print_json(v)
+        return 0 if res.packet.ok else 1
+    results = s.experiments(ids, timeout=timeout, parallel=bool(parallel))
+    out: dict[str, Any] = {"experiments": [r.view(mode, absolute=True) for r in results]}
+    batch = next((r.batch for r in results if r.batch), None)
+    if batch:
+        out["batch"] = {k: batch.get(k) for k in ("models", "slots", "reason", "seconds")}
+    out["status"] = s.status_line()
+    _print_json(out)
+    return 0 if all(r.packet.ok for r in results) else 1
+
+
+def cmd_session_screen(run_dir: str, model_id: str, candidates: str | None = None) -> int:
+    """Screen candidate corrections on the stored residual of a model (no experiment used):
+    JSON, then a markdown table of the ranking."""
+    from .screening import screen_markdown
+
+    s = Session.open(run_dir)
+    r = s.screen(model_id, _split(candidates))
+    _print_json(r)
+    print()
+    print(screen_markdown(r))
+    return 0
+
+
+def cmd_session_polish(
+    run_dir: str,
+    model_id: str,
+    budget: str | None = None,
+    restarts: int | None = None,
+    timeout: float | None = None,
+    sequential: bool = False,
+) -> int:
+    """Rerun a model with a longer budget from several seeds (one experiment) and print the
+    best run's evidence with the spread of the estimates; exit code 1 when every run failed."""
+    s = Session.open(run_dir)
+    res = s.polish(
+        model_id,
+        budget=_str_or_int(budget) or POLISH_BUDGET,
+        restarts=POLISH_RESTARTS if restarts is None else int(restarts),
+        timeout=timeout,
+        parallel=not sequential,
+    )
     v = res.view(s.config.evidence, absolute=True)
     v["status"] = s.status_line()
     _print_json(v)
@@ -315,10 +422,13 @@ __all__ = [
     "cmd_make_task",
     "cmd_report",
     "cmd_run",
+    "cmd_transfer",
     "cmd_session_compare",
     "cmd_session_experiment",
     "cmd_session_finish",
     "cmd_session_init",
     "cmd_session_inspect",
+    "cmd_session_polish",
     "cmd_session_propose",
+    "cmd_session_screen",
 ]

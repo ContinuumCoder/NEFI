@@ -17,7 +17,9 @@ A model file is one small Python module (:data:`EXAMPLE_SOURCE` is a complete on
 :func:`validate` checks a file **without executing it** and returns a :class:`ModelSpec`:
 
 * imports only from ``torch``, ``math``, ``numpy``, ``nefi`` and ``typing`` (and
-  ``__future__``); no relative or star imports;
+  ``__future__``), plus the building blocks of :mod:`nefi.scientist.mechanisms`
+  (``from nefi.scientist.mechanisms import …`` or ``import nefi.scientist.mechanisms as mech``);
+  no relative or star imports;
 * no I/O and no dynamic code: ``open``, ``exec``, ``eval``, ``compile``, ``__import__``,
   ``getattr`` / ``setattr`` / ``delattr``, ``globals`` / ``locals`` / ``vars``, ``input``, … are
   rejected, as are file readers and writers of the allowed libraries (``torch.load``,
@@ -25,9 +27,11 @@ A model file is one small Python module (:data:`EXAMPLE_SOURCE` is a complete on
 * no access to ``os``, ``sys``, ``subprocess``, ``socket``, ``importlib``, ``shutil``,
   ``pathlib`` (or other system modules) through attributes, no private or dunder attributes,
   and no assignments into imported modules;
-* ``PARAMS``, ``PRIOR``, ``NOISE``, ``REPRESENTATION`` and ``BUDGET`` are literal constants
-  assigned once at top level (defaults: ``{}``, ``"nonnegative"``, ``"auto"``, ``"neural"`` and,
-  for ``BUDGET``, the budget of the task; a ``BUDGET`` can only lower it); every parameter
+* ``PARAMS``, ``PRIOR``, ``NOISE``, ``REPRESENTATION``, ``BUDGET`` and ``WARM_START`` are
+  literal constants assigned once at top level (defaults: ``{}``, ``"nonnegative"``, ``"auto"``,
+  ``"neural"``, for ``BUDGET`` the budget of the task — a ``BUDGET`` can only lower it — and no
+  warm start; ``WARM_START = "v3"`` starts the inversion from the stored solution of model
+  ``v3``: its field and the ``PARAMS`` of the same name); every parameter
   has finite bounds ``min < max`` (``min > 0`` with ``log: true``) and ``min <= init <= max``;
   the prior parses in nefi's prior DSL; ``NOISE`` is a noise-model name, a known σ, or a
   signal-dependent model ``{"kind": "affine", "a": a, "b": b}`` (σ = a + b·|y_pred|) or
@@ -48,6 +52,7 @@ import builtins as _builtins
 import hashlib
 import linecache
 import math
+import re
 import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -61,6 +66,9 @@ from ..errors import NefiError
 #: top-level packages a model file may import
 ALLOWED_IMPORTS: tuple[str, ...] = ("torch", "math", "numpy", "nefi", "typing")
 _ALSO_ALLOWED = ("__future__",)
+#: the building blocks a model file may import besides the packages above
+MECHANISMS_MODULE = "nefi.scientist.mechanisms"
+_MECHANISMS_PARENT, _MECHANISMS_NAME = MECHANISMS_MODULE.rsplit(".", 1)
 #: the literal constants of the contract and their defaults
 CONTRACT_DEFAULTS: dict[str, Any] = {
     "PARAMS": {},
@@ -68,7 +76,9 @@ CONTRACT_DEFAULTS: dict[str, Any] = {
     "NOISE": "auto",
     "REPRESENTATION": "neural",
     "BUDGET": None,  # None: the budget of the task (a BUDGET can only lower it)
+    "WARM_START": None,  # None: a cold start; "v3": start from the stored solution of v3
 }
+_MODEL_ID = re.compile(r"^(?:model_)?v?(\d+)(?:\.py)?$", re.IGNORECASE)
 CONTRACT_NAMES: tuple[str, ...] = tuple(CONTRACT_DEFAULTS)
 NOISE_MODELS: tuple[str, ...] = ("auto", "gaussian", "poisson", "robust")
 _NOISE_ALIASES = {"huber": "robust", "mse": "gaussian", "l2": "gaussian"}
@@ -216,6 +226,9 @@ class ParamSpec:
     min: float
     max: float
     log: bool = False
+    #: a quantity that legitimately changes between recordings of the same instrument (open-beam
+    #: level, ambient offset, flash amplitude or timing); frozen parameters are the others
+    per_scan: bool = False
 
     def _ends(self) -> tuple[float, float]:
         return (math.log(self.min), math.log(self.max)) if self.log else (self.min, self.max)
@@ -250,7 +263,10 @@ class ParamSpec:
         return "min" if u <= tol else ("max" if u >= 1.0 - tol else None)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"init": self.init, "min": self.min, "max": self.max, "log": self.log}
+        d = {"init": self.init, "min": self.min, "max": self.max, "log": self.log}
+        if self.per_scan:
+            d["per_scan"] = True
+        return d
 
 
 # =============================================================================================
@@ -273,6 +289,8 @@ class ModelSpec:
             the task budget).
         model_id: id assigned when the model was proposed (``"v1"``, …).
         warnings: non-fatal remarks (missing docstring, unused parameters, …).
+        warm_start: id of an earlier model whose stored solution starts this one (``None``: a
+            cold start).
     """
 
     source: str
@@ -284,6 +302,7 @@ class ModelSpec:
     budget: str | int | None  # None: the task budget
     model_id: str | None = None
     warnings: list[str] = field(default_factory=list)
+    warm_start: str | None = None
 
     @property
     def sha256(self) -> str:
@@ -304,6 +323,7 @@ class ModelSpec:
             "noise": self.noise,
             "representation": self.representation,
             "budget": self.budget,
+            "warm_start": self.warm_start,
             "n_params": self.n_params,
             "lines": self.source.count("\n") + 1,
             "warnings": list(self.warnings),
@@ -327,6 +347,7 @@ class ModelSpec:
             budget=d.get("budget", CONTRACT_DEFAULTS["BUDGET"]),
             model_id=d.get("model_id"),
             warnings=list(d.get("warnings") or []),
+            warm_start=d.get("warm_start"),
         )
 
 
@@ -376,13 +397,26 @@ class _SafetyChecker(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for a in node.names:
+            if a.name == MECHANISMS_MODULE:
+                if not a.asname:  # nefi.scientist.<…> attributes are off limits
+                    self._err(
+                        node,
+                        f"write 'from {MECHANISMS_MODULE} import …' or 'import "
+                        f"{MECHANISMS_MODULE} as mech'",
+                    )
+                continue
             self._check_module(node, a.name)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.level:
             self._err(node, "relative imports are not allowed")
             return
-        self._check_module(node, node.module or "")
+        if node.module == _MECHANISMS_PARENT and all(
+            a.name == _MECHANISMS_NAME for a in node.names
+        ):
+            return  # from nefi.scientist import mechanisms
+        if node.module != MECHANISMS_MODULE:
+            self._check_module(node, node.module or "")
         for a in node.names:
             if a.name == "*":
                 self._err(node, "star imports are not allowed; import names explicitly")
@@ -457,9 +491,13 @@ def _parse_params(obj: Any, errors: list[str]) -> dict[str, ParamSpec]:
         if not isinstance(spec, dict):
             errors.append(f"{where} must be a dict with 'min', 'max' (and 'init', 'log')")
             continue
-        unknown = sorted(set(spec) - {"init", "min", "max", "log"})
+        unknown = sorted(set(spec) - {"init", "min", "max", "log", "per_scan"})
         if unknown:
-            errors.append(f"{where}: unknown keys {unknown}; use 'init', 'min', 'max', 'log'")
+            errors.append(
+                f"{where}: unknown keys {unknown}; use 'init', 'min', 'max', 'log', 'per_scan'"
+            )
+        if "per_scan" in spec and not isinstance(spec["per_scan"], bool):
+            errors.append(f"{where}: 'per_scan' must be True or False")
         lo, hi = spec.get("min"), spec.get("max")
         if lo is None or hi is None:
             errors.append(
@@ -491,7 +529,7 @@ def _parse_params(obj: Any, errors: list[str]) -> dict[str, ParamSpec]:
         if not lo <= init <= hi:
             errors.append(f"{where}: init={init} lies outside [{lo}, {hi}]")
             continue
-        out[name] = ParamSpec(name, init, lo, hi, log)
+        out[name] = ParamSpec(name, init, lo, hi, log, per_scan=bool(spec.get("per_scan", False)))
     return out
 
 
@@ -587,6 +625,20 @@ def _parse_budget(v: Any, errors: list[str]) -> str | int | None:
     if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
         return int(v)
     errors.append(f"BUDGET must be one of {BUDGET_NAMES} or a positive step count, got {v!r}")
+    return None
+
+
+def _parse_warm_start(v: Any, errors: list[str]) -> str | None:
+    """``"v3"`` for ``"v3"``, ``"3"``, ``"model_v3"``; ``None`` for no warm start."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        m = _MODEL_ID.match(v.strip())
+        if m:
+            return f"v{int(m.group(1))}"
+    errors.append(
+        f'WARM_START must be the id of an earlier model that was run, e.g. "v3", got {v!r}'
+    )
     return None
 
 
@@ -694,6 +746,7 @@ def check_source(source: str, *, model_id: str | None = None) -> tuple[ModelSpec
     params = _parse_params(values["PARAMS"], errors)
     noise = _parse_noise(values["NOISE"], errors)
     budget = _parse_budget(values["BUDGET"], errors)
+    warm = _parse_warm_start(values["WARM_START"], errors)
     rep = values["REPRESENTATION"]
     if not isinstance(rep, str) or rep.strip().lower() not in REPRESENTATIONS:
         errors.append(f"REPRESENTATION must be one of {REPRESENTATIONS}, got {rep!r}")
@@ -725,7 +778,10 @@ def check_source(source: str, *, model_id: str | None = None) -> tuple[ModelSpec
         budget=budget,
         model_id=model_id,
         warnings=warnings,
+        warm_start=warm,
     )
+    if model_id is not None and warm == model_id:
+        return None, [f"WARM_START names the model itself ({model_id}); name an earlier model"]
     return spec, []
 
 
@@ -759,6 +815,14 @@ def _guarded_import(
 ) -> types.ModuleType:
     if level:
         raise ImportError("relative imports are not allowed in model files")
+    blocks = name == MECHANISMS_MODULE or (
+        name == _MECHANISMS_PARENT and bool(fromlist) and set(fromlist) == {_MECHANISMS_NAME}
+    )
+    if blocks:  # the building blocks of nefi.scientist.mechanisms
+        for f in fromlist or ():
+            if f == "*" or f.startswith("_"):
+                raise ImportError(f"importing {f!r} from {name!r} is not allowed in model files")
+        return _builtins.__import__(name, globals, locals, fromlist or (), 0)
     parts = name.split(".")
     if parts[0] not in ALLOWED_IMPORTS + _ALSO_ALLOWED or any(
         p in FORBIDDEN_ATTRS or p.startswith("_") for p in parts[1:]
@@ -871,6 +935,7 @@ __all__ = [
     "DESIGN_EXAMPLE",
     "EXAMPLE_SOURCE",
     "MAX_PARAMS",
+    "MECHANISMS_MODULE",
     "NOISE_MODELS",
     "REPRESENTATIONS",
     "SIGNAL_NOISE_KEYS",

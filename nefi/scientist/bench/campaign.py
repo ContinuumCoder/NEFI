@@ -37,17 +37,21 @@ path nor ``PROTOCOL.md`` reveals the hidden mechanism)::
 
     OUT/
       _hidden/<task>/seed<k>/                     task.yaml, data.npz, hidden.yaml, hidden.npz
+      _hidden/<task>/transfer_seed<k>/            the second recording of a real task
       <public>/literal/seed<k>/                   task/, experiment/, result.json
       <public>/oracle/seed<k>/
       <public>/<condition>/<model>/seed<k>/       API session run directory + result.json
       <public>/<condition>/seed<k>/               external session run directory + result.json
+      <run>/transfer/                             transfer.json and the transfer experiment
       MANIFEST.json                               runs prepared for external agents
       campaign.json                               campaign settings (size, budget, ...)
       results.csv  report.md  figures/
 
-Every number in the report maps to a ``result.json`` and a run directory. Runs whose
-``result.json`` exists are skipped, so a campaign can be resumed or split into shards
-(``shard="i/n"`` takes every n-th run starting at index i) that share ``OUT``.
+Every number in the report maps to a ``result.json`` (or a ``transfer.json``) and a run
+directory. Runs whose ``result.json`` exists are skipped, so a campaign can be resumed or split
+into shards (``shard="i/n"`` takes every n-th run starting at index i) that share ``OUT``.
+``collect(out, transfer=True)`` adds the transfer test (:mod:`.transfer`): every finished run
+of a real task applied to a second recording of the instrument.
 
 Example::
 
@@ -78,6 +82,7 @@ from ...errors import ConfigError
 from .evaluate import evaluate, write_result
 from .human import HUMAN_BASELINES, human_baselines_for
 from .tasks import PUBLIC_NAMES, REAL_TASK_NAMES, TASK_NAMES, make_task
+from .transfer import SECOND_RECORDINGS, TRANSFER_COLUMNS, TRANSFER_DIR, merge_transfer
 
 log = logging.getLogger("nefi.scientist.bench")
 
@@ -191,6 +196,8 @@ COLUMNS: tuple[str, ...] = (
     "recall_2d",
     "defects_detected",
     "defects_total",
+    # the transfer test (``collect --transfer``): the model on a second recording
+    *TRANSFER_COLUMNS,
 )
 _INT_COLS = {
     "seed",
@@ -206,6 +213,8 @@ _INT_COLS = {
     "requests",
     "defects_detected",
     "defects_total",
+    "transfer_defects_detected",
+    "transfer_defects_total",
 }
 _BOOL_COLS = {"ok", "accepted", "fit_ok"}
 _TEXT_COLS = {
@@ -227,6 +236,9 @@ _TEXT_COLS = {
     "error",
     "mechanisms_present",
     "holdout_kind",
+    "transfer_mode",
+    "transfer_per_scan",
+    "transfer_error",
 }
 
 
@@ -411,6 +423,12 @@ def hidden_dir(out: str | Path, task: str, seed: int) -> Path:
     return Path(out) / HIDDEN_DIR / task / f"seed{int(seed)}"
 
 
+def second_recording_dir(out: str | Path, task: str, seed: int) -> Path:
+    """``OUT/_hidden/<task>/transfer_seed<k>``: the second recording of a real task (the
+    transfer test; :func:`~.transfer.ensure_recording`), next to the task's hidden files."""
+    return Path(out) / HIDDEN_DIR / task / f"transfer_seed{int(seed)}"
+
+
 def ensure_task(out: str | Path, task: str, seed: int, size: str = "default") -> Path:
     """Generate (once) the task directory with its hidden truth under ``OUT/_hidden``.
 
@@ -482,8 +500,10 @@ def _load_hidden(out: Path, task: str, seed: int, size: str):
     return Task.load(ensure_task(out, task, seed, size), hidden=True)
 
 
-def _run_fixed(spec: RunSpec, out: Path, size: str, budget: Any, device: str) -> dict[str, Any]:
-    from .baselines import literal_source, oracle_source, run_fixed_model
+def _run_fixed(
+    spec: RunSpec, out: Path, size: str, budget: Any, device: str, timeout: float | None = None
+) -> dict[str, Any]:
+    from .baselines import FIXED_TIMEOUT, literal_source, oracle_source, run_fixed_model
     from .human import human_source, run_human_baseline
 
     task = _load_hidden(out, spec.task, spec.seed, size)
@@ -494,7 +514,9 @@ def _run_fixed(spec: RunSpec, out: Path, size: str, budget: Any, device: str) ->
             raise ConfigError(f"{spec.condition!r} does not apply to task {spec.task!r}")
         kind = HUMAN_BASELINES[spec.condition].kind
         source = human_source(spec.condition, task) if kind == "model" else None
-        run_human_baseline(spec.condition, task, run_dir, spec.seed, budget=budget, device=device)
+        run_human_baseline(
+            spec.condition, task, run_dir, spec.seed, budget=budget, device=device, timeout=timeout
+        )
     else:
         source = literal_source(task) if spec.condition == "literal" else oracle_source(task)
         run_fixed_model(
@@ -505,6 +527,7 @@ def _run_fixed(spec: RunSpec, out: Path, size: str, budget: Any, device: str) ->
             seed=spec.seed,
             model_id=spec.condition,
             device=device,
+            timeout=FIXED_TIMEOUT if timeout is None else float(timeout),
         )
     res = evaluate(task, run_dir / "experiment", source=source)
     res.update(_identity(spec, size, agent_model="", backend=None))
@@ -585,6 +608,7 @@ def run_campaign(
     effort: str | None = None,
     write_report: bool = True,
     real_max_rounds: int | None = REAL_MAX_ROUNDS,
+    fixed_timeout: float | None = None,
 ) -> Path:
     """Run (this shard of) the benchmark grid and rebuild ``results.csv`` / ``report.md``.
 
@@ -605,6 +629,8 @@ def run_campaign(
         effort: effort level of the language models.
         write_report: rebuild ``results.csv``, ``report.md`` and the figures at the end.
         real_max_rounds: experiments of those runs on a real-instrument task (default 12).
+        fixed_timeout: wall-clock limit of each fixed model-file run (default
+            :data:`~.baselines.FIXED_TIMEOUT`, 30 min; raise it on a fully loaded GPU).
 
     Returns:
         The campaign directory.
@@ -631,7 +657,7 @@ def run_campaign(
         t0 = time.time()
         try:
             if spec.driver == "fixed":
-                res = _run_fixed(spec, out_p, size, budget, device)
+                res = _run_fixed(spec, out_p, size, budget, device, fixed_timeout)
             else:
                 res = _run_api(
                     spec,
@@ -870,6 +896,8 @@ def collect(
     run_fixed: bool = True,
     device: str = "auto",
     force: bool = False,
+    transfer: bool = False,
+    transfer_tasks: Iterable[str] | None = None,
 ) -> str:
     """Evaluate every finished run in ``out`` and rebuild ``results.csv`` / ``report.md``.
 
@@ -878,7 +906,9 @@ def collect(
     ``outcome.json`` is newer, when the result predates the timing columns ``agent_seconds`` /
     ``active_seconds`` or the ``predictive_chi`` column, or with ``force``). With ``run_fixed``
     the fixed runs of every task × seed seen (:func:`fixed_conditions_for`: literal, the human
-    baselines that apply, oracle / reference) are executed when their result is missing.
+    baselines that apply, oracle / reference) are executed when their result is missing. With
+    ``transfer`` every evaluated run of a real task with a second recording then gets its
+    transfer test (:func:`run_transfers`; ``transfer_tasks`` restricts it to some tasks).
 
     Returns:
         The markdown report.
@@ -942,9 +972,95 @@ def collect(
                     continue
                 write_result(res_p, res)
                 changed = True
+    if transfer:
+        n = run_transfers(
+            out_p, tasks=transfer_tasks, size=size, budget=budget, device=device, force=force
+        )
+        changed = changed or n > 0
     if changed:
         log.info("collect: results updated in %s", out_p)
     return report(out_p)
+
+
+def run_transfers(
+    out: str | Path,
+    *,
+    tasks: Iterable[str] | None = None,
+    conditions: Iterable[str] | None = None,
+    seeds: Any = None,
+    size: str | None = None,
+    budget: str | int | None = None,
+    device: str = "auto",
+    force: bool = False,
+    timeout: float | None = None,
+) -> int:
+    """The transfer test (:mod:`.transfer`) of every evaluated run of a real task that has a
+    second recording: agent runs and the fixed conditions (literal, the reference, the human
+    baselines). Each gets ``<run>/transfer/transfer.json`` (redone when its ``result.json`` is
+    newer, with another transfer version, or with ``force``); the second recordings are built
+    once per task and seed under ``OUT/_hidden/<task>/transfer_seed<k>``. ``tasks``,
+    ``conditions`` and ``seeds`` restrict the runs (parallel processes can split a campaign by
+    task). Returns the number of transfer tests run."""
+    from .transfer import ensure_recording, transfer_fresh, transfer_run
+
+    out_p = Path(out).resolve()
+    man = _manifest(out_p)
+    st = _settings(out_p)
+    size = str(size or man.get("size") or st.get("size") or "default")
+    if budget is None:
+        budget = man.get("budget", st.get("budget"))
+    want = set(_as_list(tasks, ())) if tasks is not None else None
+    conds = set(_as_list(conditions, ())) if conditions is not None else None
+    seed_set = set(_seed_list(seeds)) if seeds is not None else None
+    recordings: dict[tuple[str, int], Any] = {}
+    done = 0
+    for p in sorted(out_p.rglob(RESULT_FILE)):
+        rel = p.relative_to(out_p)
+        if rel.parts and rel.parts[0] in (HIDDEN_DIR, FIGURES_DIR):
+            continue
+        if any(".incomplete" in part or ".tmp" in part for part in rel.parts):
+            continue
+        try:
+            r = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        task, cond = str(r.get("task")), str(r.get("condition"))
+        seed = int(r.get("seed") or 0)
+        if task not in SECOND_RECORDINGS or (want is not None and task not in want):
+            continue
+        if (conds is not None and cond not in conds) or (seed_set and seed not in seed_set):
+            continue
+        run_dir = p.parent
+        if not force and transfer_fresh(run_dir, RESULT_FILE):
+            continue
+        try:
+            key = (task, seed)
+            if key not in recordings:
+                d = second_recording_dir(out_p, task, seed)
+                recordings[key] = ensure_recording(d, task, seed, size)
+            res = transfer_run(
+                _load_hidden(out_p, task, seed, size),
+                run_dir,
+                run_dir / TRANSFER_DIR,
+                condition=None if cond in AGENT_CONDITIONS else cond,
+                recording=recordings[key],
+                seed=seed,
+                size=size,
+                device=device,
+                budget=budget,
+                timeout=timeout,
+            )
+        except Exception as e:  # noqa: BLE001 - one failed transfer must not end the others
+            log.error("transfer of %s failed: %s", rel.parent, e)
+            continue
+        done += 1
+        log.info(
+            "transfer %s: χ %s%s",
+            rel.parent,
+            res.get("transfer_chi"),
+            f" ({res['error']})" if res.get("error") else "",
+        )
+    return done
 
 
 # =============================================================================================
@@ -977,7 +1093,8 @@ def _parse(col: str, v: str) -> Any:
 
 def load_results(out: str | Path) -> list[dict[str, Any]]:
     """All ``result.json`` files of a campaign as rows (``psnr_gain`` / ``oracle_gap`` filled
-    from the literal and oracle rows of the same task and seed)."""
+    from the literal and oracle rows of the same task and seed; the transfer columns from
+    ``<run>/transfer/transfer.json`` when the run has one)."""
     out_p = Path(out)
     rows: list[dict[str, Any]] = []
     for p in sorted(out_p.rglob(RESULT_FILE)):
@@ -991,7 +1108,7 @@ def load_results(out: str | Path) -> list[dict[str, Any]]:
         except (OSError, ValueError):
             continue
         r.setdefault("run_dir", str(rel.parent))
-        rows.append(r)
+        rows.append(merge_transfer(r, p.parent))
     return fill_gains(rows)
 
 
@@ -1121,11 +1238,12 @@ def real_label(condition: str) -> str:
     return REAL_LABELS.get(str(condition), str(condition))
 
 
-def _found(g: Sequence[Mapping[str, Any]]) -> str:
-    totals = [float(r["defects_total"]) for r in g if _finite(r.get("defects_total"))]
+def _found(g: Sequence[Mapping[str, Any]], prefix: str = "") -> str:
+    det, tot = f"{prefix}defects_detected", f"{prefix}defects_total"
+    totals = [float(r[tot]) for r in g if _finite(r.get(tot))]
     if not totals:
         return "—"
-    return f"{_ci((r.get('defects_detected') for r in g), 2)} / {int(max(totals))}"
+    return f"{_ci((r.get(det) for r in g), 2)} / {int(max(totals))}"
 
 
 def _seconds(g: Sequence[Mapping[str, Any]]) -> str:
@@ -1206,7 +1324,90 @@ def real_tables(rows: Sequence[Mapping[str, Any]]) -> str:
     human = human_baselines_table(rows)
     if human:
         out.append(human)
+    transfer = transfer_table(rows)
+    if transfer:
+        out.append(transfer)
     return "\n".join(out)
+
+
+def transfer_table(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The "Transfer to a second recording" section: every run with a transfer test
+    (:mod:`.transfer`), its predictive χ on the task next to the predictive χ on the second
+    recording, the second recording's labels and the parameters refitted there. Empty when no
+    run has one."""
+    t_rows = [r for r in rows if is_real_row(r) and r.get("transfer_mode")]
+    if not t_rows:
+        return ""
+    headers = [
+        "task",
+        "condition",
+        "model",
+        "n",
+        "mode",
+        "predictive χ (task) ↓",
+        "transfer χ ↓",
+        "transfer PSNR (dB) ↑",
+        "transfer SSIM ↑",
+        "transfer IoU 2-D ↑",
+        "transfer Dice 2-D ↑",
+        "defects found",
+        "per-scan parameters",
+        "failed",
+    ]
+    body = []
+    for (task, cond, model), g in _real_groups(t_rows):
+        per = sorted({s for r in g for s in str(r.get("transfer_per_scan") or "").split(";") if s})
+        failed = sum(1 for r in g if r.get("transfer_error"))
+        body.append(
+            [
+                task,
+                real_label(cond),
+                model,
+                len(g),
+                str(g[0].get("transfer_mode")),
+                _ci((r.get("predictive_chi") for r in g), 3),
+                _ci((r.get("transfer_chi") for r in g), 3),
+                _ci(r.get("transfer_psnr") for r in g),
+                _ci(r.get("transfer_ssim") for r in g),
+                _ci(r.get("transfer_iou") for r in g),
+                _ci(r.get("transfer_dice") for r in g),
+                _found(g, "transfer_"),
+                ", ".join(per) or "—",
+                f"{failed} / {len(g)}" if failed else "—",
+            ]
+        )
+    recordings = []
+    for task in sorted({str(r["task"]) for r in t_rows}):
+        text = next((r.get("transfer_recording") for r in t_rows if r["task"] == task), None)
+        spec = SECOND_RECORDINGS.get(task)
+        text = text or (spec.description if spec is not None else "")
+        recordings.append(f"- `{task}` ({_transfer_mode(t_rows, task)}): {text}.")
+    return "\n".join(
+        [
+            "### Transfer to a second recording",
+            "",
+            "Each model is applied to a second recording of the same instrument with its "
+            "instrument parameters frozen at the values fitted on the task; only the parameters "
+            "its file marks `per_scan` (open-beam level, drift, ambient offset, flash amplitude "
+            "and timing) are fitted again. `reinvert`: the field is inverted again on the second "
+            "recording and `transfer χ` is the predictive χ of its held-out slices (with its own "
+            "data-derived σ), next to its dataset labels. `predict`: no new fit; the field "
+            "fitted on the task predicts views of the same scan that the task never used "
+            "(σ of the task). A model of the instrument transfers; a model of one recording's "
+            "data does not. The fixed conditions are re-applied by their own rules (model files "
+            "written for the second recording, the published methods run again).",
+            "",
+            markdown_table(headers, body),
+            "",
+            *recordings,
+            "",
+        ]
+    )
+
+
+def _transfer_mode(rows: Sequence[Mapping[str, Any]], task: str) -> str:
+    """The transfer mode of ``task`` in ``rows`` (``reinvert`` / ``predict``)."""
+    return str(next((r.get("transfer_mode") for r in rows if r.get("task") == task), "—"))
 
 
 def human_baselines_table(rows: Sequence[Mapping[str, Any]]) -> str:
@@ -1513,7 +1714,8 @@ def report(results_dir: str | Path) -> str:
         "`recovered` means the hidden mechanism passed the task rubric. `agent time` runs from "
         "the agent's first command to the end of its session; `experiment time` is the "
         "wall-clock time of the experiments (sandbox start to evidence). Real-instrument "
-        "tasks are reported in their own tables, with the published human baselines.",
+        "tasks are reported in their own tables, with the published human baselines and, after "
+        "`collect --transfer`, the transfer of every model to a second recording.",
         "",
         results_tables(rows),
     ]
@@ -1560,5 +1762,8 @@ __all__ = [
     "results_tables",
     "rows_to_csv",
     "run_campaign",
+    "run_transfers",
+    "second_recording_dir",
+    "transfer_table",
     "write_results_csv",
 ]

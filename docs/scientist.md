@@ -22,7 +22,7 @@ brief + data ─► inspect ─► hypothesis (model file) ─► experiment (ne
 
 The agent is either a language model behind a small backend interface (the Anthropic API, a
 scripted mock, or a replay of a recorded run) or any coding agent you run yourself, which
-drives the same five steps through `nefi scientist-session-*` commands
+drives the same steps through `nefi scientist-session-*` commands
 ([external agents](scientist/agent_protocol.md)). Both leave the same run directory, so the
 benchmark scores them the same way.
 
@@ -146,6 +146,13 @@ list with line numbers.
 | `NOISE` | `"auto"` or `"gaussian"` (least squares, σ known or estimated, stopping at the noise floor RMSE ≤ σ; `"auto"` takes the noise model a task states), `"poisson"` (Poisson likelihood for counts, stopping once the mean Poisson deviance per fitted entry reaches 1), `"robust"` (Huber, no stop), a known σ, or signal-dependent noise as a dict of fixed numbers: `{"kind": "affine", "a": a, "b": b}` (σ = a + b·\|prediction\|) or `{"kind": "poisson_gaussian", "gain": g, "read": r}` (σ² = g·max(prediction, 0) + r²) — weighted least squares with σ per entry from the data, stopping at a mean (residual / σ)² of 1, and χ with σ of the prediction; the noise-floor stops wait until the annealing of the field has finished |
 | `REPRESENTATION` | `"neural"`, `"hash"`, `"grid"` or `"lowrank"` |
 | `BUDGET` | optional: `"quick"`, `"default"`, `"thorough"` or steps; it can only lower the task budget (omitted: the task budget) |
+| `WARM_START` | optional: `"v3"` starts the inversion from the stored solution of model v3 — every `PARAMS` entry of the same name at v3's estimate, and the field at v3's reconstruction when `REPRESENTATION` and `PRIOR` reproduce it — and continues without re-annealing, so a revision that adds a mechanism is compared on the same footing |
+
+Model files may also import the tested building blocks of `nefi.scientist.mechanisms`:
+`affine_response`, `bounded_polynomial`, `per_slice_drift`, `separable_gaussian_blur`,
+`scatter_kernel`, `support_mask`, `saturation`, `beer_lambert` and the σ of the signal-dependent
+noise models (`from nefi.scientist.mechanisms import separable_gaussian_blur`); they are
+differentiable in their parameters, so a model composes its physics from them.
 
 Module-level code runs once when the file is loaded, so operators, kernels and constant tensors
 are built there (a nefi operator named in a brief is called exactly as the brief shows), and
@@ -191,11 +198,24 @@ offset; a residual magnitude growing with the signal, Poisson or other signal-de
 
 ## The loop
 
-`Scientist(task, backend, config).run()` drives five tools — `inspect_data`, `propose_model`,
-`run_experiment`, `compare_models`, `finish` — and stops when the agent finishes, when the
-experiments are spent or the best model is accepted and the last revision improved its score by
-no more than 2 % (the agent then gets one turn to finish), after more than three invalid
-proposals in a row, or when a token, wall-clock or turn budget runs out. The conversation is
+`Scientist(task, backend, config).run()` drives seven tools — `inspect_data`, `propose_model`,
+`run_experiment` (one model, or up to three in one call), `screen_residual`, `polish_model`,
+`compare_models`, `finish` — and stops when the agent finishes, when the experiments are spent or
+the best model is accepted and the last revision improved its score by no more than 2 % (the
+agent then gets one turn to finish, and may polish the chosen model in it), after more than
+three invalid proposals in a row, or when a token, wall-clock or turn budget runs out.
+
+Three of the tools make the search broader and its end firmer. `screen_residual` fits candidate
+corrections — gains and offsets per slice, response polynomials, blurs, a scatter halo, drifts
+and surfaces, shifts, lag, support, a Beer–Lambert map — to the stored residual of a model with
+the field held fixed and ranks them by the share of the held-out misfit each would remove; it
+costs no experiment, so the agent ranks mechanisms before spending one (a screen is evidence,
+not a model). `run_experiment(model_ids=[…])` runs up to three candidate models concurrently
+when the GPU has room, one experiment each. `polish_model` reruns the chosen model with a longer
+budget from several seeds; its best run becomes the model's evidence and the spread of the
+estimates their uncertainty. The system prompt carries a mechanism atlas: the standard
+non-idealities of CT scanners, cameras, thermography, holography and NV sensing with their
+residual signatures and the screening candidates that test them. The conversation is
 append-only — the system prompt and the tool definitions never change, assistant turns are kept
 verbatim — so prompt caching works across the whole investigation. The best model is kept
 whatever the agent finally chooses.
@@ -243,8 +263,11 @@ nefi scientist-session-init tasks/camera_blur --out runs/agent1 --rounds 6
 nefi scientist-session-inspect runs/agent1
 nefi scientist-session-propose runs/agent1 runs/agent1/drafts/blur.py --note "Gaussian PSF"
 nefi scientist-session-experiment runs/agent1 v1
+nefi scientist-session-screen runs/agent1 v1                  # rank mechanisms; no experiment
+nefi scientist-session-experiment runs/agent1 v2 v3 --parallel   # two candidates at once
+nefi scientist-session-polish runs/agent1 v2                  # longer budget, three seeds
 nefi scientist-session-compare runs/agent1
-nefi scientist-session-finish runs/agent1 v1 --summary "…" --physics "…"
+nefi scientist-session-finish runs/agent1 v2 --summary "…" --physics "…"
 ```
 
 `session-init` copies only the public task files and writes `PROTOCOL.md` (the same protocol and
@@ -435,6 +458,71 @@ or beats it (lotus, whose reference reconstruction is itself TV-regularized). Th
 records a transmission law, an open-beam level, an offset, a centre-of-rotation parameter,
 beam hardening and a blur. The noise level the runner estimates from these sinograms is
 several times the scatter of the open-beam bins, so a χ near 1 is not the noise floor here.
+
+### Transfer to a second recording
+
+A forward model that describes the instrument also predicts other recordings of that
+instrument; a model of one recording's data does not. The transfer test takes the model a run
+accepted, freezes its instrument parameters at the values fitted on the task and applies it to
+a second recording of the same instrument. Its predictive χ there is the discovery metric:
+
+```bash
+nefi scientist-bench --collect --transfer --out runs/bench_real     # every finished run
+nefi scientist-transfer runs/bench_real/microct_walnut/scientist/seed0   # one run
+```
+
+A model file marks the parameters that legitimately change between recordings with
+`"per_scan": True` in `PARAMS`; everything else is the instrument and stays at its fitted value:
+
+```python
+PARAMS = {
+    "i0": {"init": 2200.0, "min": 1500.0, "max": 3000.0, "per_scan": True},   # tube output
+    "drift": {"init": 0.0, "min": -0.2, "max": 0.2, "per_scan": True},        # over the scan
+    "dark": {"init": 0.0, "min": -200.0, "max": 600.0},                        # the detector
+    "det_shift_mm": {"init": 0.0, "min": -1.5, "max": 1.5},                    # the geometry
+}
+```
+
+Constants stay as written, so numbers read off the first recording (a table of per-projection
+levels, an ambient level) do not follow the second one. `--per-scan a,b` names the per-scan
+parameters of a file written without the flags, `--per-scan all` refits everything (the
+in-sample bound on the second recording).
+
+| task | second recording | mode |
+|---|---|---|
+| walnut | the dataset's separate 1200-projection scan of the same slice: 120 views at 1.5 + 3k°, between the task's views, binned like the task; its tube output drifts by 20 % over the scan (2 % in the task's scan) | the field is inverted again with the frozen model; χ of its held-out projections, PSNR / SSIM against its FBP1200 |
+| lotus | the 240 projections of the 360-projection scan that the task never uses (1° and 2° after its views) | prediction only: the field fitted on the task, every parameter at its fitted value, the projector aimed at the unused angles |
+| PVC plate | sequence Z_014 of the same camera, flash and plate type (18 other holes), the task's window, binning and frames | the field is inverted again with the frozen model; χ of its held-out frames, IoU / Dice against its mask |
+
+The fixed conditions follow their own rules on the second recording: the literal and reference
+model files are written for it by the task generator (the walnut reference reads the open-beam
+level of every projection off that scan), with the reference's instrument parameters frozen;
+the published methods run again (and their lotus reconstruction is projected at the unused
+angles). The report adds a "Transfer to a second recording" table with the predictive χ on the
+task next to the transfer χ and the second recording's labels; `transfer.json` in each run's
+`transfer/` directory holds the frozen and refitted values. The forward of a prediction runs
+in the same kind of separate, limited process as an experiment. The fixed conditions (seed 0,
+predictive χ on the task → on the second recording; IoU on Z_014 in brackets):
+
+| method | walnut | lotus | PVC plate |
+|---|---|---|---|
+| literal | 8.65 → 14.2 | 5.76 → 5.62 | 2644 → 2689 (0) |
+| `fbp` | 7.93 → 20.3 | 7.36 → 6.67 | |
+| `tikhonov` | 5.34 → 12.8 | 5.99 → 5.09 | |
+| `tv_nominal` | 3.06 → 12.1 | 5.21 → 4.92 | |
+| `nefty_app_h` | | | 2.99 → 2.82 (0.22) |
+| `ppt` | | | — (0.62, 16 of 18 holes) |
+| reference | 1.17 → 1.21 | 3.39 → 3.27 | 1.37 → 1.55 (0.24) |
+
+The walnut reference keeps its prediction on a scan whose tube output drifts ten times more,
+with all five scanner parameters frozen (refitting them there gains 2 %), while the methods
+with the nominal physics lose theirs: one open-beam level cannot follow the drift. On the PVC
+plate the frozen and the fully refitted reference predict Z_014 alike (1.55 and 1.56).
+
+`python -m nefi.scientist.bench.facts --out DIR` checks instrument properties on the raw
+recordings (the walnut scanner's open-beam drift in both scans, the first frames after the flash
+in all 19 PVC sequences, a scatter kernel on the lotus's unused projections) and writes
+`facts.md`.
 
 ## Safety
 

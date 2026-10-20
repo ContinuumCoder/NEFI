@@ -164,7 +164,7 @@ installed package ([A new instance](../tutorials/04_new_instance.md)).
 
 [Discover the forward model](../scientist.md): an agent proposes forward models as code and nefi
 tests them against held-out data. `nefi scientist-run` drives a language model (`--mock` runs a
-scripted agent without an API key); the session commands expose the same five steps to a coding
+scripted agent without an API key); the session commands expose the same steps to a coding
 agent you run yourself ([External-agent protocol](../scientist/agent_protocol.md)).
 
 ```bash
@@ -173,21 +173,30 @@ nefi scientist-run TASK_DIR [--model claude-opus-5-5] [--rounds 6] [--out runs/s
                    [--budget quick|default|thorough|STEPS] [--seed S] [--device D] [--effort high]
 nefi scientist-make-task NAME --out DIR [--seed S]        # hidden-physics benchmark task
 nefi scientist-bench --out DIR [--tasks a,b] [--conditions ...] [--models ...] [--seeds 3] [--shard i/n]
-                     [--size default|tiny] [--budget B] [--prepare | --collect] [--agent-model NAME] [--mock]
+                     [--size default|tiny] [--budget B] [--prepare | --collect [--transfer]]
+                     [--agent-model NAME] [--mock]
 nefi scientist-report RESULTS_DIR
+nefi scientist-transfer RUN_DIR [--task NAME|DIR] [--out DIR] [--per-scan a,b|all] [--budget B] [--seed S]
 
 nefi scientist-session-init TASK_DIR --out RUN_DIR [--rounds N] [--budget B] [--seed S] [--evidence full|misfit_only]
                             [--no-images] [--timeout 900] [--agent-model NAME]
 nefi scientist-session-inspect RUN_DIR
 nefi scientist-session-propose RUN_DIR MODEL_FILE --note "hypothesis"
-nefi scientist-session-experiment RUN_DIR v1 [--timeout S]
+nefi scientist-session-experiment RUN_DIR v1 [v2 v3] [--parallel] [--timeout S]
+nefi scientist-session-screen RUN_DIR v1 [--candidates blur,slices,...]
+nefi scientist-session-polish RUN_DIR v3 [--budget thorough] [--restarts 2] [--timeout S] [--sequential]
 nefi scientist-session-compare RUN_DIR
 nefi scientist-session-finish RUN_DIR v1 --summary "..." --physics "..." [--agent-model NAME]
 ```
 
-The session commands print JSON, are idempotent and exit with 0 (success), 1 (rejected model file
-or failed experiment) or 2 (refused: unknown model, no experiments left, closed session). The
-`--timeout` of `session-init` is the wall-clock limit of every experiment (default 900 s); the one
-of `session-experiment` can only lower it. `--no-images` records that the agent works without
+The session commands print JSON (`compare` and `screen` add a markdown table), are idempotent and
+exit with 0 (success), 1 (rejected model file, failed experiment, or every polish run failed) or 2
+(refused: unknown model, no experiments left, closed session). The `--timeout` of `session-init`
+is the wall-clock limit of every experiment (default 900 s); the one of `session-experiment` can
+only lower it. Up to three models run in one `session-experiment` call, one experiment each;
+`--parallel` runs them concurrently as far as the free GPU memory allows. `session-screen` fits
+candidate corrections to a model's stored residual without an experiment (full evidence only);
+`session-polish` reruns a model with a longer budget from several seeds as one experiment, and
+its best run becomes the model's evidence. `--no-images` records that the agent works without
 figures, and `PROTOCOL.md` says so. With `--evidence misfit_only` nothing the commands print
 reveals the hold-out, the residual structure, the score or the acceptance.

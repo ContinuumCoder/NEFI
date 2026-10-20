@@ -590,3 +590,258 @@ Open points:
   (numbers above), while `app_h_source` and the literal model are unchanged.
 * A frame hold-out that keeps the flash frames in the fit does not test the flash model; a
   second hold-out of the earliest frames (or a per-slice score) would.
+
+## Transfer test (workflow v2, design §13)
+
+`bench/transfer.py` applies a run's accepted model to a second recording of the same instrument
+with its instrument parameters frozen; the predictive χ there (`transfer_chi`) is the discovery
+metric. `bench/facts.py` checks the candidate instrument facts of the pilot on the raw data.
+
+### Definitions
+
+* **Per-scan parameters.** A `PARAMS` entry may carry `"per_scan": True` for a quantity that
+  legitimately changes between recordings (open-beam level, drift coefficients, ambient offset,
+  flash amplitude, a time offset). Every other entry is an instrument parameter, frozen at its
+  fitted value: the transfer file gets the box `value ± 1e-6 × bracket` (in log space for
+  `log: true`; `transfer.FROZEN_WIDTH`) with `init = value`, so the optimizer cannot move it
+  (`transfer.freeze_params`). Per-scan entries keep their bracket and start at their fitted
+  value. `per_scan=None` takes the file's flags, a list names the per-scan parameters (files
+  written before the flag), `"all"` frees every parameter (a refit: the in-sample bound).
+* **The transfer file.** The accepted file as written, with `WARM_START` dropped (it names an
+  experiment of the first recording; the transfer starts cold), the `FanBeamOperator`
+  constructor calls of a CT file re-aimed at the second recording's angles
+  (`transfer.set_fanbeam_angles`: `angles_deg=`, `angles=` or the positional angle argument of
+  every constructor call, aliases followed; a CT file without one cannot be transferred and
+  gets an error result), and the frozen `PARAMS` (the `per_scan` keys removed, so the file
+  validates under today's contract). Module constants stay as written: numbers read off the
+  first recording (a per-projection table, an ambient level) do not follow the second one —
+  that is what the test measures.
+* **`reinvert`** (walnut, PVC): the field is inverted again on the second recording through
+  the sandboxed runner (`baselines.run_fixed_model`, the task's budget, the run's seed);
+  `transfer_chi` is the predictive χ of the second recording's held-out slices (the task's
+  hold-out pattern) with that recording's data-derived σ (`evaluate.reference_sigma`), next to
+  its labels: CT `transfer_psnr` / `transfer_ssim` (`ct_support` against the dense-scan
+  reference), PVC `transfer_iou` / `transfer_dice` / defects found (`pvc_defects` against the
+  second sequence's mask).
+* **`predict`** (lotus): no new fit. The field and every parameter fitted on the task predict the
+  240 projections of the same scan that the task never used; the file is re-aimed at their
+  angles (two batches of 120 views, 1° and 2° after the task's views, so files with per-view
+  constants keep their shapes) and its forward runs in a separate process
+  (`transfer.predict_sandboxed`: `python -m nefi.scientist.bench.transfer WORKDIR`, the static
+  allow-list first, `sandbox.sandbox_env`, a process group, CPU-time and file-size limits, a
+  wall-clock timeout, `load_module` with restricted builtins). `transfer_chi` uses the task's σ.
+* **Fixed conditions** are re-applied by their own rules: the literal model, the reference and
+  App. H are the files the task generator writes for the second recording (data-derived
+  constants and starting values re-read there: the walnut reference's per-projection open-beam
+  levels come from the second scan's outer bins), with the instrument parameters of the
+  reference and App. H frozen at the values fitted on the task. Their per-scan sets
+  (`SECOND_RECORDINGS[task].per_scan`; the reference files predate the flag): walnut reference
+  none; PVC reference `gain` (flash energy × camera gain), `flash_delay_s`, `offset` (the
+  camera pattern `offset_*`, the lamp profile `flash_*` and the back-face loss stay frozen);
+  App. H `gain`, `offset`. The direct published methods (FBP, Tikhonov, TV, PPT, TSR) run again
+  on the second recording as published; in `predict` mode their reconstruction is projected at
+  the new angles by the nominal projector (`human.ct_predict_at`). PPT / TSR have labels but no
+  χ.
+
+| task | mode | second recording (`transfer.SECOND_RECORDINGS`) |
+|---|---|---|
+| `real_walnut_ct` | reinvert | `sinogram1200` (the separate 1200-projection scan, `tasks.load_walnut_dense`), views 5, 15, …, 1195 (scanner angles 1.5 + 3k°), 14-pixel bins, the task's hold-out (views 3, 9, …); reference: FBP1200 scaled against this subset; `tasks.walnut_second_recording` (angle offset through `REAL_CT["walnut"]["angle_offset_deg"]`, which the generated sources write as `[-1.5 - 3.0 * k for k in range(120)]`) |
+| `real_lotus_ct` | predict | `sinogram` views 3k + 1 and 3k + 2 of the first 360, 16-pixel bins (`tasks.lotus_unused_views`) |
+| `real_pvc_thermography` | reinvert | Z_014 (`tasks.pvc_second_recording`, `REAL_SECOND["pvc"]`): 18 holes in the window, 15 on the data grid, 13 % of the data pixels; Z_004 (12 small holes, 4.8 %) and Z_017 (10 holes, 14 %) are the alternatives |
+
+Checked on the data before choosing: after a flat field per projection, view `10k` of
+`sinogram1200` matches view `k` of `sinogram120` to a correlation of 0.99916 (offsets ±1 view:
+0.99899 / 0.99884; a reversed sequence ≤ 0.90), the mean detector shift between the scans is
+0.38 raw pixels (0.019 mm) and the total attenuation per view agrees to 0.07 % ± 0.23 %: the two
+scans share the angular frame and the centre of rotation, so the walnut's geometry is frozen.
+The PVC sequences share the plate and the flash: the sound-plate rise at 20 s over 1 s is
+0.234 ± 0.005 in all 19 sequences and the rise at 1 s 1001 ± 14 counts (Z_005: 992, Z_014:
+990), while the ambient level differs (7804–8114 counts).
+
+Layout: `<run>/transfer/` holds `transfer.json` (the result: mode, recording, per-scan,
+frozen and refitted values, the transfer scores, σ, seconds, error), `task/` (the second
+recording's public files) and `experiment/` (reinvert) or `predict/` and `prediction.npz`
+(predict). The second recordings of a campaign are cached in
+`OUT/_hidden/<task>/transfer_seed<k>/` (a task directory with its hidden files, or
+`views.npz` / `views.json`). `collect(out, transfer=True, transfer_tasks=None)` runs
+`campaign.run_transfers` (also callable with `tasks=`, `conditions=`, `seeds=` to split a
+campaign over processes) after the evaluation; `load_results` merges `transfer.json` into the
+rows, `results.csv` gains `transfer_mode`, `transfer_chi`, `transfer_rmse`, `transfer_chi_fit`,
+`transfer_psnr`, `transfer_ssim`, `transfer_iou`, `transfer_dice`,
+`transfer_defects_detected`, `transfer_defects_total`, `transfer_per_scan`, `transfer_error`, and
+`report.md` the table "Transfer to a second recording" (`campaign.transfer_table`). A transfer
+is redone when its run's `result.json` is newer, with another `TRANSFER_VERSION`, or with
+`force`. `run_campaign(..., fixed_timeout=)` raises the wall-clock limit of the fixed model-file
+runs (default 30 min) for fully loaded GPUs.
+
+### Needed from the model-file contract (`model_spec.py`, not changed here)
+
+* `_parse_params` must accept the key `"per_scan"` (a bool, default `False`; anything else is a
+  validation error). Today it rejects unknown keys, so a model file that carries the flag is
+  refused by `propose`. The runner ignores the flag; `ParamSpec` may keep it (`per_scan: bool =
+  False`, in `to_dict` / `summary`) so the evidence and the notebook can show it. The bench
+  reads the flag with `ast` (`transfer.per_scan_names`) and strips it from transfer files, so the
+  transfer works with either contract.
+* Once accepted, the reference templates (`tasks._PVC_EXPERT`, the App. H template) can carry
+  the flags; `SECOND_RECORDINGS[...].per_scan` then only serves files written before.
+* The agent protocol and prompts (`prompts.py`, `docs/scientist/agent_protocol.md`) should
+  state the contract: mark with `"per_scan": True` what changes between recordings of the
+  instrument (open-beam level and drift, ambient offset, flash amplitude and timing) and keep
+  numbers read off the data out of module constants when they are per-scan; the benchmark
+  applies the accepted model to a second recording with the other parameters frozen.
+  Per-projection nuisances cannot be per-scan parameters within the 12-parameter limit (see
+  the open points).
+
+### Commands
+
+Wired in `nefi/cli.py` / `nefi/scientist/cli.py` (by the workflow-v2 work):
+
+```
+nefi scientist-bench --collect --transfer --out DIR [--tasks a,b]
+nefi scientist-transfer RUN_DIR [--task NAME|DIR] [--out DIR] [--per-scan a,b|all] [--device D]
+                        [--budget B] [--seed S] [--size S] [--timeout S]
+```
+
+They call `commands.bench(..., transfer=True)` (collect, then `campaign.run_transfers`;
+`--tasks` restricts it) and `commands.transfer_cmd(run_dir, task=None, out=None, per_scan=None,
+device=None, budget=None, seed=None, size=None, timeout=None) -> str` (the JSON of
+`transfer.json`). `transfer_cmd` splits the `--per-scan` string itself (`all` frees every
+parameter) and finds the run's task: from the campaign the run belongs to (`OUT/_hidden` and
+the cached second recording), else from `--task` (a task directory with hidden files, or a
+benchmark name generated from `$NEFI_DATA`), else from the public name and seed of the run's
+`task/` copy.
+
+### Results: the fixed conditions (seed 0, the task's budget)
+
+`run_campaign(REAL_TASK_NAMES, fixed conditions, seeds=[0])` then `run_transfers` from a
+frozen copy of the tree on GPU 0, shared with nine other processes at 100 % load (one
+inversion: walnut 5–9 min, lotus 4–6 min, PVC 20–30 min; the lotus task was built on the CPU,
+15 min, because the GPU had no memory left for its reference). Task columns: the first
+recording, as in round 2 (walnut reference 24.8 dB / χ 1.17, PVC reference χ 1.37 / IoU 0.277).
+
+| task (mode, second recording) | condition | predictive χ (task) | transfer χ | second recording's labels | refitted there |
+|---|---|---|---|---|---|
+| walnut (reinvert, 1200-projection scan) | literal | 8.65 | 14.2 | 6.50 dB / SSIM 0.066 | — |
+| | `fbp` | 7.93 | 20.3 | 21.8 dB / 0.721 | (I0: largest reading) |
+| | `tikhonov` | 5.34 | 12.8 | 18.9 dB / 0.692 | (I0: largest reading) |
+| | `tv_nominal` | 3.06 | 12.1 | 24.2 dB / 0.871 | λ by cross-validation |
+| | reference | 1.17 | **1.21** | 26.3 dB / 0.916 | nothing (I0 per projection re-read) |
+| | reference, every parameter refitted | | 1.19 | 26.1 dB / — | all five |
+| lotus (predict, 240 unused projections) | literal | 5.76 | 5.62 | | |
+| | `fbp` | 7.36 | 6.67 | | |
+| | `tikhonov` | 5.99 | 5.09 | | |
+| | `tv_nominal` | 5.21 | 4.92 | | |
+| | reference | 3.39 | **3.27** | | |
+| PVC (reinvert, Z_014, 18 holes) | literal | 2644 | 2689 | IoU 0, 0 of 18 | — |
+| | `nefty_app_h` | 2.99 | 2.82 | IoU 0.220 / Dice 0.361, 10 of 18 | gain, offset |
+| | `ppt` | — | — | IoU 0.615 / Dice 0.762, 16 of 18 | — |
+| | `tsr` | — | — | IoU 0.165 / Dice 0.283, 9 of 18 | — |
+| | reference | 1.37 | **1.55** | IoU 0.242 / Dice 0.390, 13 of 18 | gain, flash delay, offset |
+| | reference, every parameter refitted | | 1.56 | IoU 0.338 / Dice 0.505, 11 of 18 | all twelve |
+
+* **Walnut.** The reference, with all five scanner parameters frozen at the values fitted on
+  the 120-projection scan (detector shift 0.264 mm, dark level 20.5 counts, flat-field slope
+  0.0019, beam hardening −0.048, blur 0.22 bins) and the open-beam level of every projection
+  read off the second scan, predicts the second scan's held-out projections at χ 1.21; refitting
+  all five there gives 1.19 (shift 0.282 mm, dark 34, beam hardening −0.090, blur 0.20): the
+  scanner model transfers, and freezing costs 2 %. The published nominal-geometry methods lose
+  their prediction (FBP 7.9 → 20.3, Tikhonov 5.3 → 12.8, TV 3.1 → 12.1): one open-beam level
+  (the largest reading) cannot follow the second scan's tube output, which drifts by 20 % (2 %
+  in the task's scan); their labels barely move (TV 24.1 → 24.2 dB). The literal model stays
+  meaningless (6.5 dB). The reference's PSNR is higher on the second recording (26.3 against
+  24.8 dB) because the label, FBP1200, is that scan's own reconstruction.
+* **Lotus.** Predicting the 240 unused projections ranks the methods as the task's 20 held-out
+  ones do, each χ 2–15 % lower (the unused views lie 1° and 2° from task views, most of them
+  fitted; a held-out view lies 3° from its fitted neighbours). It tests angular consistency
+  within one scan, not a new recording.
+* **PVC.** The reference transfers at χ 1.55 (task 1.37) with the camera pattern, the lamp
+  profile and the back-face coefficient frozen, and refitting all twelve parameters on Z_014
+  predicts its held-out frames no better (1.56), although it fits the fitted frames better
+  (χ_fit 3.29 against 3.94) and outlines more of the holes (IoU 0.34 against 0.24): the higher
+  χ belongs to Z_014 (18 holes on 13 % of the data pixels, against 10 holes on 9 %), not to the
+  freezing. The refit finds the same lamp profile (tilts −0.050 / +0.077 against −0.046 /
+  +0.078) and the same per-scan values as the frozen transfer (flash delay 0.138 s and gain 119
+  against 0.137 s and 118), but another offset surface (x terms −30 / +53 counts against −12 /
+  +36) and a smaller back-face coefficient (0.00052 against 0.00072 mm/s): the offset surface is
+  partly specific to the recording. The fitted delay and gain move between the sequences
+  (0.165 → 0.137 s, −9 %) although their raw early cooling is the same (apparent delay 0.19 s,
+  the rise at 1 s 992 and 990 counts; facts below), so these per-scan values absorb more than
+  the flash. App. H (gain and offset only, both per-scan) transfers at 2.82; PPT finds 16 of the
+  18 holes of Z_014 (IoU 0.62): the label ranking of round 2 holds on the second sequence.
+
+### Results: candidate instrument facts (`python -m nefi.scientist.bench.facts`)
+
+**Walnut scanner, open-beam level per projection** (mean of the outer 56 detector pixels at
+both ends; noise: robust σ of the change between consecutive projections over √2; step: a
+change beyond 5 robust σ):
+
+| scan | views | level (counts) | range | first → last | noise | largest step | steps > 5σ |
+|---|---|---|---|---|---|---|---|
+| `sinogram120` (the task) | 120 | 2195 | −0.88 … +1.31 % | −0.53 % | 0.070 % | +0.33 % (3.3 σ) between projections 35 and 36 (108°) | 0 |
+| `sinogram1200` (the second scan) | 1200 | 2010 | −10.2 … +10.0 % | −11.8 % | 0.089 % | −1.11 % (8.8 σ) at 978→979 (293.7°) | 9 |
+| its views 5::10 (the transfer recording) | 120 | 2010 | −10.2 … +9.9 % | −12.9 % | 0.23 % | −3.95 % at views 1→2 (7.5°) | 1 |
+
+The tube output drifts in both scans; the 1200-projection scan (ten times longer) rises 4.6 %
+to a maximum at 64° and falls 18 % to 310°, with steps beyond 5 σ at 140°, 291°, 294° and
+352°. The task scan's "+1.2 % step at projection 35" of the pilot is a 0.33 % change at 3.3 σ
+inside a rise, not a step beyond the noise. Tube-output drift is an instrument fact; its shape
+is per scan, so it is per-scan in a model (a table of per-projection levels read off one scan
+does not transfer).
+
+**PVC-Infrared, the first frames after the flash** (all 19 sequences; sound plate of the task's
+window, more than 8 camera pixels from a hole; frame 0 is the first camera frame after the
+flash, frame 1 the next, 0.1 s later; the semi-infinite law A (t + d)^-1/2 fitted over
+0.1–1 s and over 1–10 s and extrapolated to frame 0):
+
+| | ambient (counts) | rise at 1 s | frame 0 / frame 1 | d (0.1–1 s) | frame 0 / law (0.1–1 s) | d (1–10 s) | frame 0 / law (1–10 s) | rise 20 s / 1 s |
+|---|---|---|---|---|---|---|---|---|
+| median of 19 | 7830 | 997 | 1.287 | 0.190 s | 1.05 | 0.093 s | 0.75 | 0.235 |
+| range of 18 (Z_007 apart) | 7804–8114 | 990–1051 | 1.283–1.290 | 0.187–0.192 s | 1.04–1.05 | 0.055–0.142 s | 0.58–0.92 | 0.224–0.241 |
+| Z_007 | 7806 | 1023 | 1.72 | 0.111 s | 1.26 | 0.027 s | 0.63 | 0.229 |
+
+The early transient is the same in 18 of 19 sequences (frame 0 / frame 1 = 1.287 ± 0.002,
+apparent flash delay 0.190 ± 0.002 s, frame 0 at 1.05 of the law fitted to the first second):
+a property of the camera and the flash, not of the plate; in Z_007 the first frame comes
+earlier after the flash (0.11 s), so the flash-to-frame timing is per recording. Against the
+law fitted over 1–10 s the first frame sits at 0.58–0.92 (median 0.75): the "0.81 of the 1/√t
+extrapolation" of the pilot depends on the fit window, and "1.15" does not reproduce with
+either definition. The plate (rise at 20 s over 1 s: 0.234 ± 0.005) and the flash energy (rise
+at 1 s within ±1 % in 17 sequences, Z_007 +3 %, Z_015 +5 %) are the same; the ambient level is per
+recording.
+
+**Lotus scanner, a scatter kernel** (the reference with and without a wide Gaussian kernel
+along the detector, −log((1 − f) e^−A + f K ∗ e^−A) + air offset, both fitted on the task's 120
+views, then predicting the 240 unused projections):
+
+| model | χ_fit | predictive χ (20 held-out) | transfer χ (240 unused) | +1° / +2° | PSNR / SSIM | fitted |
+|---|---|---|---|---|---|---|
+| reference | 3.18 | 3.36 | 3.23 | 3.24 / 3.22 | 31.4 / 0.930 | shift 0.311 mm, air 0.021, BH −0.049 |
+| + scatter kernel | 3.20 | 3.35 | 3.24 | 3.25 / 3.23 | 31.2 / 0.932 | f = 0.021, width 15 bins |
+
+The kernel takes 2 % of the signal and changes no χ beyond the run-to-run spread (two runs of
+the same reference: 3.23 and 3.27): a scatter halo is not what the lotus data lack.
+
+### Open points
+
+* `model_spec` does not accept `"per_scan"` yet (see above); until it does, agents cannot flag
+  per-scan parameters and every parameter of an agent's file is frozen. The campaigns of rounds
+  1 and 2 predate the flag: `--per-scan a,b` declares them after the fact (recorded in
+  `transfer.json`).
+* Per-projection nuisances do not fit the contract: a tube output that drifts by 20 % with
+  steps (the walnut's second scan) needs one level per projection, which no model file can read
+  off the data and no 12-parameter file can fit. The reference re-reads them by its rule (its
+  generator), agents can only fit a parametric drift, so the walnut transfer favours the
+  reference. A per-slice per-scan parameter (fitted per projection or frame, outside the
+  12-parameter limit) would close the gap.
+* The lotus mode tests one scan's angular consistency; the lotus record has no second scan.
+* `transfer_chi` inherits `predictive_chi`'s single data-derived σ per recording (a normalized
+  RMSE, not a likelihood χ), and runs are not bit-reproducible on a GPU (the lotus reference: 3.23
+  and 3.27 in two runs), so differences of a few per cent are ties.
+* One second sequence cannot tell the instrument from the plate: on Z_014 the frozen and the
+  refitted PVC reference predict alike while their offset surfaces differ, and the per-scan
+  delay and gain move although the raw early cooling does not. A transfer to several sequences
+  (Z_004, Z_017) would show which of the reference's parameters belong to the camera and which
+  to the recording (`REAL_SECOND["pvc"]["sequence"]`, or `recording=` of `transfer_test`).
+* The walnut's transfer label (FBP1200) is the second scan's own reconstruction, while the task
+  compares against another scan's reconstruction: the PSNR columns of the task and of the
+  transfer are not on the same footing.

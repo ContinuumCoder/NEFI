@@ -17,9 +17,19 @@ from typing import Any
 
 from .evidence import ACCEPT_CHI, ACCEPT_STRUCTURE, IMPROVEMENT_STOP
 from .llm import FINISH_MARKER
-from .model_spec import ALLOWED_IMPORTS, EXAMPLE_SOURCE, MAX_PARAMS, noise_label
+from .model_spec import ALLOWED_IMPORTS, EXAMPLE_SOURCE, MAX_PARAMS, MECHANISMS_MODULE, noise_label
 
-TOOL_NAMES = ("inspect_data", "propose_model", "run_experiment", "compare_models", "finish")
+TOOL_NAMES = (
+    "inspect_data",
+    "propose_model",
+    "run_experiment",
+    "screen_residual",
+    "polish_model",
+    "compare_models",
+    "finish",
+)
+#: the tools a reply without a tool call is reminded of
+NUDGE_TOOLS = ("propose_model", "run_experiment", "compare_models", "finish")
 
 
 def prior_table() -> str:
@@ -68,7 +78,7 @@ parameters, and nefi's reconstruction with it is the image of the unknown.
 
 # Protocol
 
-You work through five tools:
+You work through seven tools:
 
 1. `inspect_data` — statistics of the measurement: value range, noise level (known or
    estimated) and how it varies with the signal, spatial correlation, spectrum, thumbnails, and
@@ -82,23 +92,42 @@ You work through five tools:
    packet (and figures when they are enabled). Each call uses one experiment of a fixed budget
    — also when the model fails or the inversion exceeds the wall-clock limit of an experiment
    (stated in the task); results are deterministic, so never re-run a model.
-4. `compare_models()` — all experiments in a table, best first.
-5. `finish(model_id, summary, discovered_physics)` — end the investigation with your chosen
+   `run_experiment(model_ids=[…])` runs up to three registered models in one call,
+   concurrently when the GPU has room; each counts as one experiment.
+4. `screen_residual(model_id, candidates)` — uses no experiment: fits candidate corrections to
+   the stored residual of a model that was run, by linear least squares with the field held
+   fixed (gains and offsets per slice, response polynomials, Gaussian blurs, a scatter halo,
+   smooth drifts and surfaces, sub-pixel shifts, lag, support, a Beer–Lambert map; the atlas
+   below names them), and reports the share of the misfit each would remove on the fitted and
+   on the held-out entries — the held-out share, with coefficients fitted without those
+   entries, is the honest number — with the fitted coefficients in natural units.
+   `candidates` (names or prefixes) restricts the screen; by default every family that applies
+   to the data is screened. Not available when the evidence is the fit on the fitted entries
+   only.
+5. `polish_model(model_id, budget, restarts)` — reruns a model that was run with a longer
+   budget (default `"thorough"`) from the session seed and `restarts` further seeds (default
+   2; the first run keeps its `WARM_START`, the others start cold). It counts as one
+   experiment, reports the mean and spread of every nuisance estimate over the runs — their
+   uncertainty — and its best run becomes the model's evidence, the one `compare_models` and
+   `finish` use.
+6. `compare_models()` — all experiments in a table, best first.
+7. `finish(model_id, summary, discovered_physics)` — end the investigation with your chosen
    model. `summary`: what you tested and what the evidence showed, in a few sentences.
    `discovered_physics`: the mechanisms of the chosen model in physical terms, with parameter
    estimates and units (for example "Gaussian PSF, σ = 1.8 px; gain 1.3; offset 0.05").
 
-Work in cycles: hypothesis → model file → experiment → analysis → revision. Before each tool
-call, write one or two plain sentences with the hypothesis you are testing or the decision you
-took from the last evidence and why; they go into the lab notebook. After every tool round a
-status line gives the experiments used and the best model so far with the rule that chose it:
-the accepted model with the lowest score, or the lowest score while none is accepted. Call
-`finish` when the best model is accepted and a further revision is unlikely to improve it, or
-when the experiments are spent. A revision that scores worse counts as no improvement; once the
-physics is accepted, do not spend experiments on prior-strength tweaks. After a first
-acceptance, one confirmation experiment that tests the remaining untested claim of the brief (a
-stated constant, the linearity of the response) is good practice; stop after it unless it
-improves the score by more than the stop threshold.
+Work in cycles: hypothesis → model file → experiment → analysis (with a screen of the residual)
+→ revision. Before each tool call, write one or two plain sentences with the hypothesis you are
+testing or the decision you took from the last evidence and why; they go into the lab notebook.
+After every tool round a status line gives the experiments used and the best model so far with
+the rule that chose it: the accepted model with the lowest score, or the lowest score while none
+is accepted. Call `finish` when the best model is accepted and a further revision is unlikely to
+improve it, or when the experiments are spent; with an experiment left, polish the chosen model
+first. A revision that scores worse counts as no improvement; once the physics is accepted, do
+not spend experiments on prior-strength tweaks. After a first acceptance, one confirmation
+experiment that tests the remaining untested claim of the brief (a stated constant, the
+linearity of the response) is good practice; stop after it unless it improves the score by more
+than the stop threshold.
 
 # The model file
 
@@ -108,12 +137,24 @@ improves the score by more than the stop threshold.
 
 Rules, checked before anything runs:
 
-- Imports only from {imports}. No file, network or system access (`open`, `os`, `sys`,
-  `subprocess`, `torch.load`, `numpy.save`, …), no `exec`, `eval`, `compile` or `getattr`, no
-  private (`_name`) or dunder attributes, no assignments into imported modules.
-- `PARAMS`, `PRIOR`, `NOISE`, `REPRESENTATION` and `BUDGET` are literal constants (numbers,
-  strings, dicts) assigned once at top level; when omitted they default to `{{}}`,
-  `"nonnegative"`, `"auto"`, `"neural"` and, for `BUDGET`, the task budget.
+- Imports only from {imports} and, by name, the building blocks of
+  `{mechanisms}` (the cheat sheet lists them), for example
+  `from {mechanisms} import affine_response`. No file, network or system access
+  (`open`, `os`, `sys`, `subprocess`, `torch.load`, `numpy.save`, …), no `exec`, `eval`,
+  `compile` or `getattr`, no private (`_name`) or dunder attributes, no assignments into
+  imported modules.
+- `PARAMS`, `PRIOR`, `NOISE`, `REPRESENTATION`, `BUDGET` and `WARM_START` are literal
+  constants (numbers, strings, dicts) assigned once at top level; when omitted they default to
+  `{{}}`, `"nonnegative"`, `"auto"`, `"neural"`, for `BUDGET` the task budget, and no warm
+  start.
+- `WARM_START = "v3"` (optional) starts the inversion from the stored solution of `v3`, which
+  must have run successfully: every `PARAMS` entry with the same name starts at v3's estimate,
+  and the field starts at v3's reconstruction when this file's `REPRESENTATION` and `PRIOR`
+  reproduce it (otherwise it starts fresh); a restored field then continues without
+  re-annealing at 0.3 × the learning rate, and one that already fits to the noise floor is kept
+  as it is. `run.decisions.init` of the evidence says what was restored. Use it when a revision
+  adds a mechanism to `v3`, so the comparison tests the mechanism rather than a new
+  optimization path.
 - `forward(x, p)`: `x` is the unknown field, a tensor with the task's unknown shape; `p` maps
   each parameter name to a 0-d tensor in natural units. Return the predicted measurement with
   exactly the data's shape (complex outputs are compared as real and imaginary parts). Use
@@ -121,7 +162,11 @@ Rules, checked before anything runs:
   rounding), create tensors with `device=x.device, dtype=x.dtype`, and combine the values of
   `p` with torch functions (not `math`), or they cannot be estimated. The forward is called
   thousands of times on the native grid: keep it vectorized and fast.
-- `PARAMS`: at most {max_params} entries `{{"init": v0, "min": lo, "max": hi, "log": bool}}`.
+- `PARAMS`: at most {max_params} entries `{{"init": v0, "min": lo, "max": hi, "log": bool}}`
+  (plus `"per_scan": True` for a quantity that changes between recordings of the same
+  instrument, such as an open-beam level, an ambient offset or a flash amplitude; the other
+  parameters describe the instrument and are frozen when the model is transferred to a second
+  recording).
   Bounds are required and finite; use `"log": True` (with `min > 0`) for scale-like quantities
   such as widths, gains and rates. Each parameter is optimized through a sigmoid on its box,
   jointly with the field, so it never leaves `[min, max]`.
@@ -165,8 +210,9 @@ with σ per entry taken from the data during the fit; every χ of the evidence u
 final prediction, and the fit stops at a mean (residual / σ)² of 1 per fitted entry. A single
 global σ overestimates χ when the noise grows with the signal (and gives the quiet entries too
 little weight): read a and b (or g and r) off the noise levels of `inspect_data`
-(`noise.by_level`) rather than tuning them, and compare the evidence's `sigma` with
-`sigma_data`, the data's own noise estimate that every model shares.
+(`noise.by_level`; `noise.by_level_fits` holds both dicts fitted to those levels by least
+squares) rather than tuning them, and compare the evidence's `sigma` with `sigma_data`, the
+data's own noise estimate that every model shares.
 
 `REPRESENTATION` — `"neural"` (coordinate MLP with annealed Fourier features; the default and
 the strongest prior), `"hash"` (multiresolution hash grid; sharp or fine detail), `"grid"` (one
@@ -176,6 +222,12 @@ nearly separable fields).
 `BUDGET` (optional) — `"quick"`, `"default"`, `"thorough"` or a number of steps; it can only
 lower the task budget. Leave it out to use the task budget; `"quick"` makes a cheap screening
 run.
+
+`{mechanisms}` — tested building blocks a model file may import. All are
+differentiable torch functions; their parameters may be numbers or the 0-d tensors of `p`, so
+nefi estimates them. They model; which mechanisms the data need is still the hypothesis.
+
+{blocks}
 
 # Reading the evidence
 
@@ -226,9 +278,22 @@ run.
 
 - List the candidate mechanisms before you start: blur or point-spread function, gain and
   offset, saturation or another nonlinearity, the noise model, geometry or propagation distance,
-  background, boundary conditions, wrong constants in the brief.
-- Test the literal model of the brief first, then add one mechanism at a time and let the
+  background, boundary conditions, wrong constants in the brief. The mechanism atlas below lists
+  the standard non-idealities of common instruments.
+- Test the literal model of the brief first, then add one mechanism per revision and let the
   evidence decide.
+- Screen before you spend an experiment: `screen_residual` on the latest model ranks the
+  candidates by the share of the held-out misfit each would remove, at no cost. The field is
+  held fixed, so a screen under-states what the field has absorbed (a missing blur shows mostly
+  on held-out entries; the screen's `warning` says when that is the case) and a family with
+  many coefficients removes fitted misfit by chance (compare with `chance`): treat the ranking
+  as a shortlist, and take its coefficients as starting values and brackets for the next model.
+- Test breadth in parallel: when two or three mechanisms remain plausible, write one revision
+  per mechanism — each the current best model plus that mechanism, with `WARM_START` from it —
+  and run them in one `run_experiment(model_ids=[…])` call. Keep the winner, then screen again.
+- Polish at the end: the optimizer stops where its budget ends, not where the physics does.
+  With an experiment left, `polish_model` on the chosen model reruns it longer from several
+  seeds; quote its estimates with their spread in `discovered_physics`.
 - Keep PARAMS few, with physically plausible brackets: every parameter costs 0.02 in the score
   and can trade off against the field.
 - Let the residual structure discriminate:
@@ -273,17 +338,336 @@ run.
   concentrations), intermediate values and soft edges in the reconstruction are themselves
   evidence of a blur or a resolution mismatch, even when the residual shows no edge signature:
   a free field imitates the blur, the prior reveals it.
+
+{atlas}
 """
+
+#: the building blocks of the cheat sheet: (call, what it models, parameters)
+BLOCK_TABLE: tuple[tuple[str, str, str], ...] = (
+    (
+        "`affine_response(y, gain, offset)`",
+        "detector gain and dark level: `gain·y + offset`",
+        "gain per unit of signal, offset in data units (numbers or maps)",
+    ),
+    (
+        "`bounded_polynomial(y, coeffs, order, scale)`",
+        "smooth nonlinear response `y + scale·Σ c_k (y/scale)^k`, k = 2 … order, with y/scale "
+        "clipped to ±2 (beam hardening, a slightly nonlinear detector)",
+        "dimensionless `c_k`; `scale` a fixed signal level (the data's typical maximum)",
+    ),
+    (
+        '`per_slice_drift(y, coeffs, axis=0, basis="poly", mode="gain")`',
+        "slow drift along projections or frames: `y·(1 + Σ c_k φ_k(s))`, or "
+        '`y + Σ c_k φ_k(s)` with `mode="offset"`',
+        '`c_k` (relative, or data units); `φ_k` Legendre polynomials (`"poly"`) or cos/sin '
+        'pairs over the record (`"fourier"`)',
+    ),
+    (
+        '`separable_gaussian_blur(x, sigma, padding="replicate", axes=None)`',
+        "Gaussian point-spread function, detector or focal-spot blur",
+        "`sigma` in pixels, one value or one per axis; `axes=(-2, -1)` blurs each frame",
+    ),
+    (
+        "`scatter_kernel(y, amplitude, width, axes=None)`",
+        "scatter, glare, stray light: `y + amplitude·(G_width ∗ y)`",
+        "amplitude (a fraction), width in pixels (wide)",
+    ),
+    (
+        "`support_mask(x, radius_or_mask, axes=None, soft=0.0)`",
+        "the unknown vanishes outside a disc around the grid centre, or outside a mask",
+        "radius in pixels",
+    ),
+    (
+        "`saturation(y, level, knee)`",
+        "soft clipping at the full-well or ADC level",
+        "level and knee width in data units",
+    ),
+    (
+        "`beer_lambert(path, I0, dark=0.0)`",
+        "transmission: `dark + I0·exp(−path)`",
+        "I0 and dark in data units",
+    ),
+    (
+        "`affine_noise(level, a, b)`, `poisson_gaussian_noise(level, gain, read)`",
+        "σ per entry of the `NOISE` dicts (for checks; `NOISE` itself stays a literal)",
+        "as in `NOISE`",
+    ),
+)
+
+#: the mechanism atlas: (family, [(mechanism, signature, screening candidates, model with)])
+ATLAS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
+    (
+        "X-ray CT (projections × detector bins)",
+        (
+            (
+                "raw intensities, not line integrals",
+                "strongly curved data against prediction; misfit largest in the object's shadow",
+                "beer_lambert",
+                "`beer_lambert`",
+            ),
+            (
+                "detector response: dark level, gain, flat field",
+                "bias in the air region; slope or curvature against the prediction",
+                "gain_offset, poly2, gain_surface",
+                "`affine_response` (maps allowed)",
+            ),
+            (
+                "source output drift, steps between projections",
+                "χ by slice trends or jumps over the projections; a per-projection bias in "
+                "the air region",
+                "slices_axis0, drift_poly, drift_fourier",
+                "`per_slice_drift`",
+            ),
+            (
+                "beam hardening",
+                "cupping: residual growing with the path length; curvature against the prediction",
+                "poly2, poly3",
+                "`bounded_polynomial` on the line integrals",
+            ),
+            (
+                "scatter",
+                "smooth halo inside and around the shadow; excess low-frequency power",
+                "scatter, offset_surface",
+                "`scatter_kernel` on the intensities",
+            ),
+            (
+                "centre of rotation, detector shift or tilt, angles",
+                "antisymmetric residual at the object's edges along the detector; sinusoidal "
+                "over a turn",
+                "shift, shift_drift",
+                "geometry parameters of the projector",
+            ),
+            (
+                "afterglow, detector lag",
+                "the residual follows the previous projection",
+                "lag",
+                "a fraction of the previous projection",
+            ),
+            (
+                "detector pixel gain or offset (rings)",
+                "stripes at fixed detector bins through every projection",
+                "slices_axis1",
+                "a per-bin gain or offset",
+            ),
+            (
+                "focal spot and detector blur",
+                "edge dipoles along the detector; high-frequency residual",
+                "blur_last",
+                "`separable_gaussian_blur` along the detector",
+            ),
+            (
+                "attenuation outside the object",
+                "predicted structure where the rays miss the object",
+                "support_radius, support_rows, support_hull",
+                "`support_mask`",
+            ),
+        ),
+    ),
+    (
+        "Optical and fluorescence cameras (images or frame stacks)",
+        (
+            (
+                "point-spread function, defocus",
+                "edge dipoles; `chi_fit` < 0.8 with `chi_holdout` > 1.25 on smooth data",
+                "blur",
+                "`separable_gaussian_blur`",
+            ),
+            (
+                "gain and offset (dark level)",
+                "constant bias; slope against the prediction",
+                "gain_offset",
+                "`affine_response`",
+            ),
+            (
+                "fixed pattern, row or column noise",
+                "stripes along rows or columns, the same in every frame",
+                "slices_axis, offset_surface",
+                "an offset map",
+            ),
+            (
+                "uneven illumination, vignetting",
+                "smooth multiplicative trend over the field",
+                "gain_surface",
+                "`affine_response` with a gain map",
+            ),
+            (
+                "background, stray light, glare",
+                "smooth additive trend; bias in dark regions",
+                "offset_surface, scatter",
+                "`scatter_kernel`, an offset map",
+            ),
+            (
+                "saturation",
+                "flattening at the top of data against prediction",
+                "poly3",
+                "`saturation`",
+            ),
+            (
+                "photon and read noise",
+                "`variance_trend` > 0; σ rising with the level in `noise.by_level`",
+                "",
+                "a `NOISE` dict (`noise.by_level_fits`)",
+            ),
+        ),
+    ),
+    (
+        "Thermography (frames of a surface temperature or radiance)",
+        (
+            (
+                "camera gain, offset and fixed pattern",
+                "the same pattern in every frame",
+                "offset_surface, slices_axis0",
+                "`affine_response` with maps",
+            ),
+            (
+                "emissivity or responsivity map",
+                "a pattern that scales with the signal",
+                "gain_surface",
+                "a gain map",
+            ),
+            (
+                "non-uniform heating (flash, lamp)",
+                "a multiplicative pattern strongest in the early frames",
+                "gain_surface",
+                "an amplitude map of the initial heating",
+            ),
+            (
+                "pulse duration and timing",
+                "the first frames off while the later ones fit; χ by slice worst at the start",
+                "slices_axis0, drift_poly",
+                "a finite pulse or a time offset",
+            ),
+            (
+                "convection and radiation losses",
+                "late frames systematically too warm or too cold",
+                "drift_poly, slices_axis0",
+                "a face loss (Robin) coefficient",
+            ),
+            (
+                "lateral boundaries",
+                "residual concentrated at the window edges",
+                "offset_surface, support_hull",
+                "the in-plane boundary conditions",
+            ),
+            (
+                "reflections",
+                "a static additive pattern",
+                "offset_surface",
+                "an offset map",
+            ),
+            (
+                "early transient of a thin surface layer",
+                "only the first frame misfits",
+                "slices_axis0",
+                "finer depth resolution near the surface",
+            ),
+        ),
+    ),
+    (
+        "In-line holography",
+        (
+            (
+                "propagation distance",
+                "fringes mismatched around edges, worse at high spatial frequency",
+                "blur, shift",
+                "the distance as a parameter",
+            ),
+            (
+                "wavelength or pixel pitch",
+                "fringe spacing scaled across the field",
+                "",
+                "the constant as a parameter",
+            ),
+            (
+                "partial coherence, detector blur",
+                "fringe contrast decaying with spatial frequency",
+                "blur",
+                "`separable_gaussian_blur`",
+            ),
+            (
+                "uneven illumination",
+                "smooth multiplicative trend",
+                "gain_surface",
+                "a gain map",
+            ),
+        ),
+    ),
+    (
+        "Spin-defect (NV) sensing",
+        (
+            (
+                "background rate",
+                "a constant offset in the rates",
+                "gain_offset",
+                "`affine_response`",
+            ),
+            (
+                "standoff distance",
+                "features too sharp or too broad",
+                "blur",
+                "the standoff as a parameter",
+            ),
+            (
+                "readout gain",
+                "a slope against the prediction",
+                "gain_offset",
+                "`affine_response`",
+            ),
+        ),
+    ),
+)
+
+_ATLAS_HEAD = """\
+# Mechanism atlas
+
+The standard non-idealities of common instrument families, the signature each leaves in the
+evidence of a model that lacks it, the `screen_residual` candidates that test it (by name or
+prefix: `slices_axis` covers every axis) and the block or parameter that models it. The atlas
+says what to test, not what a given instrument has."""
+
+_BLOCKS_TAIL = """\
+The screen reports drift coefficients in the basis of `per_slice_drift`, and polynomial
+coefficients for `bounded_polynomial` with the `gain` and `offset` of `affine_response`."""
+
+
+def _md_table(header: tuple[str, ...], rows: Any) -> str:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(r) + " |" for r in rows]
+    return "\n".join(lines)
+
+
+def blocks_table() -> str:
+    """Markdown table of the building blocks of :mod:`nefi.scientist.mechanisms`."""
+    return _md_table(("block", "what it models", "parameters"), BLOCK_TABLE) + "\n\n" + _BLOCKS_TAIL
+
+
+def atlas_text() -> str:
+    """The mechanism atlas (markdown): per instrument family, mechanism, signature, screening
+    candidates and the block that models it."""
+    parts = [_ATLAS_HEAD]
+    for family, rows in ATLAS:
+        shown = [
+            (m, s, ", ".join(f"`{c.strip()}`" for c in scr.split(",")) if scr else "—", b)
+            for m, s, scr, b in rows
+        ]
+        parts.append(
+            f"{family}:\n\n" + _md_table(("mechanism", "signature", "screen", "model with"), shown)
+        )
+    return "\n\n".join(parts)
 
 
 @functools.lru_cache(maxsize=1)
 def system_prompt() -> str:
-    """The static system prompt (protocol, model-file contract, nefi cheat sheet, guidance)."""
+    """The static system prompt (protocol, model-file contract, nefi cheat sheet, guidance and
+    the mechanism atlas)."""
     return _SYSTEM.format(
         example=EXAMPLE_SOURCE.rstrip(),
         imports=", ".join(f"`{m}`" for m in ALLOWED_IMPORTS),
+        mechanisms=MECHANISMS_MODULE,
         max_params=MAX_PARAMS,
         priors=prior_table(),
+        blocks=blocks_table(),
+        atlas=atlas_text(),
         lo=ACCEPT_CHI[0],
         hi=ACCEPT_CHI[1],
         smax=ACCEPT_STRUCTURE,
@@ -373,7 +757,8 @@ def task_prompt(
     else:
         shown = (
             "the fit on the fitted entries only: no hold-out, residual structure, score or "
-            "acceptance, and the best model so far is the one whose χ_fit is closest to 1"
+            "acceptance, and the best model so far is the one whose χ_fit is closest to 1; "
+            "screen_residual is not available"
         )
     figures = (
         "on: the evidence includes figures"
@@ -436,12 +821,23 @@ def status_line(
     return s + f"; best so far: {best} ({detail}" + (f"; rule: {rule})" if rule else ")")
 
 
-def finish_request(reason: str) -> str:
-    """The loop's request to end the investigation (one more turn, ``finish`` only)."""
-    return (
+def finish_request(reason: str, *, polish: bool = False) -> str:
+    """The loop's request to end the investigation (one more turn, ``finish`` only; with
+    ``polish`` a ``polish_model`` call is accepted in that turn too)."""
+    text = (
         f"{FINISH_MARKER} {reason} Call finish now with the model you choose, a summary and the "
         "discovered physics."
     )
+    if polish:
+        text += (
+            " If the chosen model is not polished yet, you may first call polish_model on it "
+            "(one experiment); you then get one more turn to finish."
+        )
+    return text
+
+
+def polished_reason() -> str:
+    return "The chosen model is polished."
 
 
 def nudge(stop_reason: str | None = None) -> str:
@@ -451,8 +847,7 @@ def nudge(stop_reason: str | None = None) -> str:
             "Your reply was cut off at the output limit. Continue more concisely with a tool call."
         )
     return (
-        "Continue with a tool call: " + ", ".join(TOOL_NAMES[1:]) + " (finish ends the "
-        "investigation)."
+        "Continue with a tool call: " + ", ".join(NUDGE_TOOLS) + " (finish ends the investigation)."
     )
 
 
@@ -481,19 +876,25 @@ file was rejected or the experiment failed (read the printed errors), 2 the comm
 | `inspect_data` | `nefi scientist-session-inspect {run}` |
 | `propose_model` | `nefi scientist-session-propose {run} MODEL_FILE --note "hypothesis"` |
 | `run_experiment` | `nefi scientist-session-experiment {run} v1` |
+| `run_experiment(model_ids=[…])` | `nefi scientist-session-experiment {run} v4 v5 v6 --parallel` |
+{screen_row}| `polish_model` | `nefi scientist-session-polish {run} v3 [--restarts 2]` |
 | `compare_models` | `nefi scientist-session-compare {run}` |
 | `finish` | `nefi scientist-session-finish {run} v1 --summary "..." --physics "..."` |
 
 Each experiment has a wall-clock limit of {timeout:.0f} s (`--timeout` can only lower it); an
 experiment that fails or is stopped at the limit still uses one of the {rounds} experiments.
+Several models in one `experiment` command count as one experiment each and, with
+`--parallel`, run concurrently when the GPU has room (the output says how many ran at a
+time). A polish is one experiment; the limit of each of its runs grows with its budget (the
+defaults are `--budget thorough --restarts 2`).{screen_note}
 
 Integrity rules:
 
 - Work only inside this run directory; keep your draft model files in `{run}/drafts/`.
 - Never read files outside it, and never look for or open `hidden.*` files of the task.
 - Never edit nefi, the runner or the session's records (`session.json`, `transcript.jsonl`,
-  `evidence/`, `experiments/`, `outcome.json`); the evidence is produced only by the experiment
-  command.
+  `evidence/`, `experiments/`, `screens/`, `outcome.json`); the evidence is produced only by
+  the experiment, screen and polish commands.
 {extra}- Write the hypothesis note (`--note`) before each experiment; keep PARAMS few.
 - Use at most {rounds} experiments, then finish.
 """
@@ -533,7 +934,24 @@ def protocol_document(
     extra = (_MISFIT_RULE if evidence == "misfit_only" else "") + (
         "" if images else _NO_FIGURES_RULE
     )
-    commands = COMMANDS_SECTION.format(run=run_dir, rounds=max_rounds, timeout=limit, extra=extra)
+    full = evidence == "full"
+    commands = COMMANDS_SECTION.format(
+        run=run_dir,
+        rounds=max_rounds,
+        timeout=limit,
+        extra=extra,
+        screen_row=(
+            f"| `screen_residual` | `nefi scientist-session-screen {run_dir} v1 "
+            "[--candidates blur,slices]` |\n"
+            if full
+            else ""
+        ),
+        screen_note=(
+            " A screen uses no experiment and prints a ranking table after its JSON."
+            if full
+            else " Screening is not available in this session."
+        ),
+    )
     task = task_prompt(
         summary,
         max_rounds=max_rounds,
@@ -546,11 +964,16 @@ def protocol_document(
 
 
 __all__ = [
+    "ATLAS",
+    "BLOCK_TABLE",
     "TOOL_NAMES",
+    "atlas_text",
+    "blocks_table",
     "budget_description",
     "converged_reason",
     "finish_request",
     "nudge",
+    "polished_reason",
     "prior_table",
     "protocol_document",
     "rounds_reason",

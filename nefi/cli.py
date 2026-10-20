@@ -17,8 +17,9 @@ Commands (``nefi <command> --help`` for the options)::
     nefi scientist-run TASK_DIR [--mock]        a language model discovers the forward model
     nefi scientist-make-task NAME --out DIR     hidden-physics benchmark task
     nefi scientist-bench --out DIR [...]        benchmark grid; nefi scientist-report DIR
+    nefi scientist-transfer RUN_DIR             a run's instrument model on a second recording
     nefi scientist-session-init TASK_DIR --out RUN_DIR   external-agent session, then
-         scientist-session-{inspect,propose,experiment,compare,finish} RUN_DIR ...
+         scientist-session-{inspect,propose,experiment,screen,polish,compare,finish} RUN_DIR ...
 
 ``TARGET`` is a registered instance name (``nefi list instances``) or a config file. Two YAML
 layouts are accepted::
@@ -1067,6 +1068,9 @@ def _scientist(name: str) -> Callable[..., int]:
 _S_TASK = Opt("task_dir", (), str, REQUIRED, "task directory (task.yaml + data.npz)")
 _S_RUN = Opt("run_dir", (), str, REQUIRED, "session run directory")
 _S_MODEL_ID = Opt("model_id", (), str, REQUIRED, "model id, e.g. v1")
+_S_MODEL_IDS = Opt(
+    "model_ids", (), str, REQUIRED, "model id(s), e.g. v1, or up to three: v4 v5 v6", multiple=True
+)
 _S_BUDGET = Opt(
     "budget", ("--budget",), str, None, "nefi budget per experiment: quick|default|thorough|steps"
 )
@@ -1144,6 +1148,14 @@ SCIENTIST_COMMANDS: tuple[Command, ...] = (
                 "collect", ("--collect",), bool, False, "collect external runs into a report", True
             ),
             Opt("agent_model", ("--agent-model",), str, None, "name of the external agent"),
+            Opt(
+                "transfer",
+                ("--transfer",),
+                bool,
+                False,
+                "collect, then the transfer test of every finished run of a real task",
+                True,
+            ),
         ),
     ),
     Command(
@@ -1151,6 +1163,22 @@ SCIENTIST_COMMANDS: tuple[Command, ...] = (
         _scientist("cmd_report"),
         "Tables and figures of a scientist benchmark results directory.",
         (Opt("results_dir", (), str, REQUIRED, "results directory of scientist-bench"),),
+    ),
+    Command(
+        "scientist-transfer",
+        _scientist("cmd_transfer"),
+        "Transfer test of one finished run: its instrument model on a second recording (JSON).",
+        (
+            Opt("run_dir", (), str, REQUIRED, "a finished run (outcome.json or experiment)"),
+            Opt("task", ("--task",), str, None, "task directory or benchmark task name"),
+            Opt("out", ("--out", "-o"), str, None, "output directory (default RUN_DIR/transfer)"),
+            Opt("per_scan", ("--per-scan",), str, None, "parameters refitted per scan (a,b|all)"),
+            _DEVICE,
+            _S_BUDGET,
+            _S_SEED,
+            Opt("size", ("--size",), str, None, "task size: default | tiny"),
+            Opt("timeout", ("--timeout",), float, None, "wall-clock limit (s)"),
+        ),
     ),
     Command(
         "scientist-session-init",
@@ -1196,8 +1224,52 @@ SCIENTIST_COMMANDS: tuple[Command, ...] = (
     Command(
         "scientist-session-experiment",
         _scientist("cmd_session_experiment"),
-        "Run a registered model in the sandbox and print its evidence packet (JSON).",
-        (_S_RUN, _S_MODEL_ID, _S_TIMEOUT_RUN),
+        "Run registered models in the sandbox (up to three, one experiment each) and print "
+        "their evidence packets (JSON).",
+        (
+            _S_RUN,
+            _S_MODEL_IDS,
+            _S_TIMEOUT_RUN,
+            Opt(
+                "parallel",
+                ("--parallel",),
+                bool,
+                False,
+                "run several models concurrently when the GPU has room",
+                True,
+            ),
+        ),
+    ),
+    Command(
+        "scientist-session-screen",
+        _scientist("cmd_session_screen"),
+        "Screen candidate corrections on a model's stored residual (no experiment used): JSON, "
+        "then a ranking table.",
+        (
+            _S_RUN,
+            _S_MODEL_ID,
+            Opt(
+                "candidates",
+                ("--candidates",),
+                str,
+                None,
+                "comma-separated candidate names or prefixes (default: all that apply)",
+            ),
+        ),
+    ),
+    Command(
+        "scientist-session-polish",
+        _scientist("cmd_session_polish"),
+        "Rerun a model with a longer budget from several seeds (one experiment): the best run "
+        "becomes its evidence, the spread of the estimates their uncertainty.",
+        (
+            _S_RUN,
+            _S_MODEL_ID,
+            Opt("budget", ("--budget",), str, None, "budget of each run (default thorough)"),
+            Opt("restarts", ("--restarts",), int, None, "runs from further seeds (default 2)"),
+            _S_TIMEOUT_RUN,
+            Opt("sequential", ("--sequential",), bool, False, "one run at a time", True),
+        ),
     ),
     Command(
         "scientist-session-compare",
@@ -1453,7 +1525,9 @@ def build_parser():
         for o in cmd.opts:
             if not o.flags:
                 kw: dict[str, Any] = {"help": o.help, "metavar": o.metavar or o.name.upper()}
-                if o.default is not REQUIRED:
+                if o.multiple:
+                    kw["nargs"] = "+" if o.default is REQUIRED else "*"
+                elif o.default is not REQUIRED:
                     kw.update(nargs="?", default=o.default)
                 if o.type is not str:
                     kw["type"] = o.type
@@ -1520,8 +1594,10 @@ def _typer_callback(cmd: Command):
 
     params = []
     for o in cmd.opts:
-        if o.multiple:
-            ann: Any = typing.Optional[list[o.type]]  # noqa: UP045
+        if o.multiple and not o.flags and o.default is REQUIRED:
+            ann: Any = list[o.type]  # a required positional with one or more values
+        elif o.multiple:
+            ann = typing.Optional[list[o.type]]  # noqa: UP045
         elif o.flag:
             ann = bool
         elif o.default is None:
