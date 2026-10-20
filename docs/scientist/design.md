@@ -41,8 +41,9 @@ nefi/scientist/
   bench/
     __init__.py
     tasks.py        # hidden-physics task generators (registry)
-    baselines.py    # literal (brief-only) and oracle forward models per task
-    evaluate.py     # metrics against the hidden truth, mechanism rubric
+    baselines.py    # literal (brief-only) and oracle / reference forward models per task
+    human.py        # published methods of the real tasks (FBP, Tikhonov, TV; App. H, PPT, TSR)
+    evaluate.py     # metrics against the hidden truth, mechanism rubric, predictive χ
     campaign.py     # tasks × conditions × seeds, sharding, CSV + markdown report
     commands.py     # make_task / bench / report behind the CLI commands
 ```
@@ -59,6 +60,10 @@ class TaskData:
     mask: Tensor | None = None    # 1/0 observed entries (broadcastable to y)
     noise_std: float | None = None  # known noise, else None
     known: dict[str, Any] = {}    # constants the brief may refer to (pixel size, wavelengths, ...)
+    noise_model: str | dict | None = None   # the noise model a user of the instrument knows:
+                                  # "gaussian" | "poisson" | an affine / poisson_gaussian NOISE
+                                  # dict (§4); public: a hint in the task prompt, the model for
+                                  # NOISE = "auto", the σ of the predictive χ (§9); None: unknown
 
 @dataclass
 class HoldoutSpec:
@@ -67,6 +72,8 @@ class HoldoutSpec:
     axis: int = 0; every: int = 5; offset: int | None = None   # slices (offset default every // 2)
     seed: int = 0                 # random
     def mask(shape, observed=None) -> BoolTensor   # held-out entries, a subset of observed
+    def slice_indices(n) -> list[int]              # held-out slices along an axis of length n
+    def describe(shape=None) -> str                # with the data shape: "20 of 120 (indices …)"
 
 @dataclass
 class HiddenTruth:               # NEVER shown to the agent
@@ -89,10 +96,15 @@ class Task:
     holdout: HoldoutSpec = HoldoutSpec()
     budget: str | int = "default" # nefi budget for each experiment
     hidden: HiddenTruth | None = None
-    meta: dict[str, Any] = {}     # public metadata (generator, seed, units, ...)
+    meta: dict[str, Any] = {}     # public metadata (generator, seed, units, real_data, ...)
     # observed_mask(), holdout_mask(), fit_mask(), public(), summary(), save(dir, include_hidden=True),
-    # Task.load(dir, hidden=True), Task.has_hidden(dir)
+    # Task.load(dir, hidden=True), Task.has_hidden(dir), real_data (meta["real_data"])
 ```
+
+`Task.summary()` (what the agent is told) adds `holdout_kind` and `real_data` to the brief,
+shapes, noise, constants, hold-out description and budget, and `data.noise_model` when the task
+declares one. A declared noise model is written to `task.yaml` only when there is one, so the
+digests of existing tasks do not change.
 
 `Task.public()` returns the agent-visible part only. `Task.save(dir)` writes `task.yaml` +
 `data.npz` and, when there is a hidden truth, `hidden.yaml` + `hidden.npz` (ground truth under
@@ -116,7 +128,9 @@ PARAMS = {                        # nuisance parameters nefi estimates jointly w
     "offset":    {"init": 0.0, "min": -1.0, "max": 1.0},
 }
 PRIOR = "nonnegative + piecewise_constant"   # nefi prior DSL (one head prior + penalties)
-NOISE = "auto"                    # "auto" | "gaussian" | "poisson" | "robust" | float sigma
+NOISE = "auto"                    # "auto" | "gaussian" | "poisson" | "robust" | float sigma |
+                                  # {"kind": "affine", "a": a, "b": b} |
+                                  # {"kind": "poisson_gaussian", "gain": g, "read": r}
 REPRESENTATION = "neural"         # "neural" | "hash" | "grid" | "lowrank"
 BUDGET = "default"                # may only lower the task budget
 
@@ -124,6 +138,12 @@ def forward(x, p):                # x: field tensor of task.shape, p: dict name 
     ...
     return y_pred                 # must match task.data.y.shape (real; complex allowed)
 ```
+
+A signal-dependent `NOISE` is a dict of fixed numbers (finite, `>= 0`, not all zero; read off the
+data, not fitted): `affine` means σ = a + b·|y_pred| per entry, `poisson_gaussian` means
+σ² = gain·max(y_pred, 0) + read². `model_spec.parse_noise(value) -> (noise, errors)` normalizes
+every `NOISE` form (the same rules check a task's declared `noise_model`), `noise_label(noise)`
+prints it.
 
 `model_spec.validate(source, *, model_id=None) -> ModelSpec` parses the module with `ast` and
 never executes it. It enforces the allow-list (imports from torch, math, numpy, nefi, typing and
@@ -172,23 +192,37 @@ the task budget applies); `device="auto"` is
 `NEFI_DEVICE`, else CUDA when available, else CPU. The runner:
 
 1. loads the task (public part only) and the model file (validated again, executed with
-   restricted builtins), estimates σ on all observed entries when it is not known, and builds
+   restricted builtins), takes σ of the data (`runner.data_sigma(task)`: the known σ, else
+   nefi's estimate on all observed entries — the same for every model), and builds
    `nefi.from_forward(FunctionOperator(NuisanceForward(...), trainable=True), Measurement(y,
-   mask = observed & ~holdout, noise_std = σ), shape, prior, noise, representation, budget)`;
+   mask = observed & ~holdout, noise_std = σ), shape, prior, noise, representation, budget)`.
+   `NOISE = "auto"` takes the noise model the task declares, if any
+   (`runner.experiment_noise`). A signal-dependent `NOISE` dict puts the per-entry σ of the
+   *data* (the prediction is not known yet) into `Measurement.noise_std` and makes the data term
+   the weighted least squares `mean((y − pred)² / σ²)` (`runner.weight_data_term`: nefi's
+   noise-aware MSE, its weight rescaled to 1 at the initial iterate as the automatic balancing
+   does, so the prior strengths stay relative to it);
 2. inverts (seeded; deterministic algorithms requested); records stage stops, time, memory. The
    noise floor ends the fit once annealing has finished: nefi's Gaussian rule `RMSE ≤ τσ` for
-   `NOISE = "auto"` / `"gaussian"`, and for `NOISE = "poisson"` the solver callback
+   `NOISE = "auto"` / `"gaussian"`, for `NOISE = "poisson"` the solver callback
    `PoissonDiscrepancyStop` — the mean Poisson deviance `2[y ln(y/μ) − (y − μ)]` per fitted entry
-   `≤ τ²` — both with `τ = 1` and the stop reason `discrepancy`;
-3. computes the **evidence packet** on the fitted and on the held-out entries;
+   `≤ τ²` — and for a signal-dependent model `WeightedDiscrepancyStop` — the mean
+   `(residual / σ)²` per fitted entry `≤ τ²` (nefi's own rule is switched off) — all with `τ = 1`
+   and the stop reason `discrepancy`;
+3. computes the **evidence packet** on the fitted and on the held-out entries; a
+   signal-dependent model's χ uses the σ of the final prediction, and a hold-out of whole slices
+   adds the χ of every slice along its axis;
 4. writes `evidence.json`, `recon.npz` (`field`, `prediction`, `data`, `residual`, `observed`,
-   `holdout`, `fit`, `sigma`, `noise_model`; complex data as stacked real/imag), and figures:
+   `holdout`, `fit`, `sigma`, `sigma_data`, `sigma_map` (per entry, for Poisson and
+   signal-dependent models), `noise_model`, `noise_params` (JSON), `holdout_kind`, `slice_axis`;
+   complex data as stacked real/imag), and figures:
    `panel.png` (data | prediction | residual | reconstruction), `panel_misfit.png` (data |
    prediction | reconstruction), `residual_spectrum.png`, `fit_curve.png` (data loss per step —
-   for Poisson data the mean deviance per fitted entry with its noise floor 1; a loss that
-   reaches zero or below is drawn as `loss − min + floor` on the log axis — and data against
-   prediction). Data with more than two axes get one panel row for each of their first, middle
-   and last slice along the leading axis;
+   for Poisson data the mean deviance per fitted entry, for a signal-dependent model the mean
+   `(residual / σ)²`, both with their noise floor 1; a loss that reaches zero or below is drawn
+   as `loss − min + floor` on the log axis — and data against prediction). Data with more than
+   two axes get one panel row for each of their first, middle and last slice along the leading
+   axis;
 5. exits 0; any exception is captured into `evidence.json["error"]` with a short traceback of the
    model-file frames so the agent can fix the model. A process that dies (timeout, CPU limit,
    signal) gets a synthesized failure packet.
@@ -216,18 +250,30 @@ class EvidencePacket:
     score: float                                # selection score, lower is better (inf when not ok)
     verdict: str                                # one line (noise-floor band, over-fit, structure, bounds)
     figures: dict[str, str]                     # name -> path (run-directory relative in a session)
-    noise_model: str                            # the model's NOISE ("gaussian" for a given σ)
+    noise_model: str                            # the model's NOISE ("gaussian" for a given σ;
+                                                # "affine" / "poisson_gaussian")
     n_fit: int; n_holdout: int
     params_at_bound: dict[str, str]             # name -> "min" | "max": within 5 % of an edge
                                                 # (transformed coordinate)
     accepted: bool
     recon: str | None                           # recon.npz path
+    noise_params: dict[str, float]              # a, b / gain, read of a signal-dependent NOISE
+    sigma_data: float | None                    # σ of the data themselves (same for every model)
+    holdout_kind: str                           # "random" | "slices" | "none"
+    slice_axis: int | None                      # axis of a whole-slice hold-out
+    chi_slices: list[dict]                      # per slice along it: index, held_out, n, chi, rmse
     # to_dict / from_dict / save / load (JSON; non-finite numbers as null),
-    # agent_view(mode="full" | "misfit_only"), summary_row(mode), failure(model_id, error)
+    # agent_view(mode="full" | "misfit_only"), slice_view(), summary_row(mode),
+    # failure(model_id, error)
 ```
 
 The residual is `r = y − prediction` in units of σ on the fitted entries (for `NOISE="poisson"`
-σ is the per-entry `sqrt(prediction)`). `ResidualStats`: `n`, `mean`, `std`, `skew`, `kurtosis`
+σ is the per-entry `sqrt(prediction)`, for a signal-dependent model the per-entry σ of the
+prediction, `evidence.noise_sigma` floored at 0.1 % of its median: `evidence.sigma_map`). With
+a hold-out of whole slices `chi_holdout` measures the prediction of slices the fit never saw;
+`slice_chi` adds χ per slice, the verdict names the worst held-out slice, and the agent view
+shows `chi_by_slice` (`slice_view()`: every held-out slice, the fitted ones up to 24 of them or
+their range and the three worst; withheld in `misfit_only`). `ResidualStats`: `n`, `mean`, `std`, `skew`, `kurtosis`
 (excess), `frac_beyond_3sigma`, `lag1_autocorr` (per axis, `None` for axes shorter than 4),
 `low_freq_fraction` (energy below a quarter of the Nyquist frequency, radially, DC excluded),
 `low_freq_white` (the same fraction for white noise on this grid), `low_freq_excess`,
@@ -447,6 +493,12 @@ Scoring (`bench/evaluate.py`), all automatic:
 - `psnr`, `ssim` of the best reconstruction vs the hidden truth; `psnr_gain` over the literal
   baseline; `oracle_gap` = PSNR(oracle) − PSNR(agent).
 - `fit_ok`: `0.8 <= chi_holdout <= 1.25` of the accepted model.
+- `predictive_chi` (and `predictive_rmse`): RMS of `(data − prediction) / σ` over the held-out
+  entries with a σ that no model chooses (`evaluate.reference_sigma`: the task's declared noise
+  model on the data, else its known σ, else the runner's estimate), read from `recon.npz`; for a
+  whole-slice hold-out the reference-free measure of predicting unseen data. `chi_holdout` uses
+  the model's own noise model, which a signal-dependent `NOISE` sets; `predictive_chi` cannot be
+  moved by a model's noise declaration. `None` for a method without a prediction.
 - `mechanism`: task rubric on the accepted model: parameter within tolerance (e.g. σ within 25 %)
   and a structural check on the source (`ast`: presence of a convolution / exp / tanh / propagation
   distance as a parameter), returning `recovered | partial | missing`.
@@ -454,10 +506,15 @@ Scoring (`bench/evaluate.py`), all automatic:
   `active_seconds` (wall-clock time of the experiments) and `compute_seconds` (the inversions).
 
 Conditions: `literal` (brief-only forward, no agent), `oracle` (true forward), `scientist`
-(`max_rounds=6`), `one_shot` (`max_rounds=1`), ablations `no_images`, `misfit_only`
-(evidence without hold-out and residual structure), and models {Opus 5.5, Sonnet 5.5}; 3 seeds.
-`bench/campaign.py` runs the grid with `--shard i/n`, writes `results.csv` and the markdown tables
-of the report.
+(`max_rounds=6`; 12 on a real-instrument task), `real_scientist` (`max_rounds=12`), `one_shot`
+(`max_rounds=1`), ablations `no_images`, `misfit_only` (evidence without hold-out and residual
+structure), the human baselines of the real tasks (§9a), and models {Opus 5.5, Sonnet 5.5}; 3
+seeds. `campaign.condition_settings(condition, max_rounds, real=, real_max_rounds=)` gives the
+session settings; `grid` skips a human baseline on the tasks it does not apply to
+(`campaign.applies`). `bench/campaign.py` runs the grid with `--shard i/n`, writes `results.csv`
+(with `predictive_chi`, `predictive_rmse`, `holdout_kind`) and the markdown tables of the report.
+`scientist-bench --max-rounds N` sets both budgets; without it the configuration's `max_rounds`
+(6) and `real_max_rounds` (12) apply.
 
 ### 9a. Real instrument data
 
@@ -468,8 +525,17 @@ The hidden part holds what the dataset provides and no truth parameters: `mechan
 instrument; not planted"`, `rubric = {"real": True, "metrics": key, "structure": [...]}` (the
 structural checks only record mechanisms; kinds `call`, `param_name`, `constant`, `string`,
 `keyword`, `bc_lateral`, `any`), the literal model and, as `oracle_source` (also
-`hidden.extra["expert_source"]`), an expert reference model. Real tasks are registered but kept
-out of `TASK_NAMES` (`REAL_TASK_NAMES`), so the default grid and the tests do not need data.
+`hidden.extra["reference_source"]`, formerly `"expert_source"`), a hand-built reference model,
+which the reports label `reference`. Real tasks are registered but kept out of `TASK_NAMES`
+(`REAL_TASK_NAMES`), so the default grid and the tests do not need data. Their public meta says
+`real_data: True`, and the task prompt then adds a paragraph: nothing was planted, the model
+is scored against the methods practitioners publish for such data on the predictive hold-out and
+the dataset's labels, and beating them is the goal (no mechanism is named).
+
+The hold-out of a real task is whole slices: every 6th projection of a CT task (views 3, 9, …,
+117: 20 of 120; `tasks.REAL_CT_HOLDOUT`) and frames 2, 6 and 10 of the thermography task
+(3 of 12), so `chi_holdout` and `predictive_chi` measure the prediction of projections or
+frames no fit saw. Agent conditions get 12 experiments on a real task.
 
 | task | public name | data | unknown | scored by |
 |---|---|---|---|---|
@@ -481,15 +547,39 @@ The CT briefs hand over `nefi.physics.fanbeam.FanBeamOperator` (ray-driven fan-b
 projector for a flat detector, differentiable in μ and in a detector shift, an angle offset and
 a detector tilt; `at_resolution` keeps the detector) with the nominal geometry, and state
 neither the transmission law, the open-beam or air level, a dark level, beam hardening nor the
-centre of rotation. Their expert models are `baselines.expert_source(task)` (the same text as
-`oracle_source`).
+centre of rotation. Their reference models are `baselines.reference_source(task)` (the same text
+as `oracle_source`; `expert_source` is the former name).
+
+**Human baselines** (`bench/human.py`, fixed conditions run by `run_campaign` and `collect` on
+the tasks of their family, `human.human_baselines_for(task)`): published methods, run as
+published on the fitted entries only and never tuned against the labels, scored like the
+agents' models (`run_human_baseline(name, task, out_dir, seed, budget=, device=)` writes
+`experiment/{evidence.json, recon.npz, method.json}`; `method.json` holds the definition, the
+citation and every value the method chose).
+
+| condition | task family | method |
+|---|---|---|
+| `fbp` | CT | fan-beam FBP (ramp filter, flat detector; Kak & Slaney 1988, §3.4.2) of the log-transformed data (readings: `m = log(I0 / reading)`, `I0` the largest fitted reading as in the walnut dataset's `m`; exported projections as they are), nominal geometry, trapezoidal angular weights for the views that remain |
+| `tikhonov` | CT | `(AᵀA + αI) μ = Aᵀm`, α = 10, conjugate gradients from zero with MATLAB `pcg` defaults (≤ 20 iterations, tolerance 1e-6): the datasets' scripts (`example.m`, `Lotus_Tikhonov.m`) with the nominal projector |
+| `tv_nominal` | CT | `min_{μ≥0} ½‖Aμ − m‖² + λ TV(μ)`, nominal projector, no calibration, Chambolle–Pock (2011) iterations; λ by hold-out cross-validation inside the fitted projections (every 5th validates) on a half-decade grid around a data-derived scale |
+| `nefty_app_h` | thermography | the task's `hidden.extra["app_h_source"]`: NeFTY App. H as published (offset + gain × the front face for a uniform flash, Robin back face, zero-flux in-plane boundaries), inverted by nefi |
+| `ppt` | thermography | pulsed phase thermography (Maldague et al. 2002; Ibarra-Castanedo & Maldague 2004): DFT phase of the fitted frames interpolated onto 1 s, contrast against the median pixel at 0.01–0.5 Hz, depth `1.82 sqrt(α / (π f))`, mask at 2 robust σ |
+| `tsr` | thermography | thermographic signal reconstruction (Shepard et al. 2002, 2015): 5th-order log-log polynomial per pixel over the fitted frames from 1 s on, rise above an ambient level fitted with the semi-infinite law up to 15 s, depth `1.8 sqrt(α t_peak)`, mask at 2 robust σ |
+
+The CT methods predict every projection through the nominal projector (readings as
+`I0 exp(−Aμ)`), so they have a predictive χ; PPT and TSR give a mask and depths but no
+prediction, lifted to a diffusivity volume (`depth_to_alpha_volume`, the defect 50× below the
+bulk over 15 % of the thickness) that the App. H.3 projection maps back to exactly their mask.
+`nefi/baselines/thermography.tsr` takes explicit `times` for unevenly spaced frames.
 
 `evaluate` dispatches a real task to the metric registered under its key
 (`evaluate.register_real_metric`; `REAL_METRICS`), skips PSNR against a truth unless that metric
-returns one, sets `mechanism = "real"` and lists `mechanisms_present`. `campaign.report` puts
-real tasks in their own table (`oracle` shown as `expert`), and `results.csv` gains the
-columns `mechanisms_present`, `iou_2d`, `dice_2d`, `precision_2d`, `recall_2d`,
-`defects_detected`, `defects_total`.
+returns one, sets `mechanism = "real"` and lists `mechanisms_present`; a human baseline's result
+carries its `method`. `campaign.report` puts real tasks in their own tables: every condition
+(`oracle` shown as `reference`, with the predictive χ) and the `human_baselines` table (the
+fixed conditions with their definitions and citations; `campaign.human_baselines_table`).
+`results.csv` gains the columns `mechanisms_present`, `iou_2d`, `dice_2d`, `precision_2d`,
+`recall_2d`, `defects_detected`, `defects_total`.
 
 ## 10. CLI
 
@@ -564,4 +654,46 @@ and `figures/` hold no withheld field or figure (while `evidence/` and `outcome.
 full evidence and the timing fields), the `scientist-run --mock` command, and the Anthropic
 backend's requests, retries and parsing against a fake client. Rubric checks, the operator calls
 stated in briefs, the PSF width of `camera_saturation` and campaign table assembly (with the
-timing columns) are tested with the benchmark. Benchmark runs are not tests.
+timing columns) are tested with the benchmark. `tests/test_scientist_noise_holdout.py` covers the
+signal-dependent `NOISE` dicts (validation, the weighted data term and its discrepancy stop, χ
+with σ of the prediction, a task's declared noise model as hint and `"auto"` default), the
+whole-slice hold-out (description, per-slice χ in packet and agent view, the runner), the
+real-data paragraph of the task prompt and the predictive χ;
+`tests/test_scientist_human_baselines.py` runs every human baseline on small synthetic fan-beam
+scans and a synthetic flash recording, the CG / TV / angular-weight building blocks, the round
+budgets and grid of the campaign, and a campaign of the fixed conditions with its
+`human_baselines` table. Benchmark runs are not tests.
+
+## 13. Workflow v2: finding forward models beyond the hand-built ones
+
+The first campaigns showed that one experiment per revision, a single global noise level and a
+fixed step budget leave two gaps: agents explore mechanisms one at a time and greedily, and they
+stop where the optimizer stops rather than where the physics does. Workflow v2 adds, within the
+same contract:
+
+- **Residual screening without an experiment.** `screen_residual(model_id, candidates)` fits
+  candidate correction families to the residual of a finished experiment by linear least squares
+  (per-view or per-frame gains and offsets, polynomials in the prediction, separable convolution
+  kernels, scatter-like wide kernels, angular or temporal drifts, support masks) and reports the
+  misfit each would remove. The agent ranks mechanisms before spending an experiment; the ranking
+  is evidence, not a model.
+- **Mechanism atlas.** The protocol lists the standard non-idealities of each instrument family
+  (detector response, open-beam drift, dark level, beam hardening, scatter, geometry calibration,
+  afterglow; camera gain/offset/pattern, emissivity, flash duration and non-uniformity, convection,
+  reflections, lateral losses) with their residual signatures, so recall does not depend on the
+  model's memory of the day.
+- **Mechanism blocks.** `nefi.scientist.mechanisms` offers tested building blocks (bounded
+  polynomial response, per-slice drift with few coefficients, separable Gaussian blur, scatter
+  kernel, support mask, affine noise) so a model file composes physics instead of re-deriving code;
+  the hypothesis stays the agent's.
+- **Candidates in parallel.** A revision may propose up to three models that differ in one
+  mechanism each; they run concurrently on the GPU and count as three experiments, so breadth no
+  longer costs wall-clock time.
+- **Warm starts and polishing.** A model file may declare `WARM_START = "v3"` to start the field
+  and the shared nuisance parameters from a previous experiment; after the last revision the
+  session polishes the chosen model with a longer budget and two restarts and reports the spread of
+  the nuisance estimates as their uncertainty.
+- **Transfer test.** For instruments with a second recording (a different scan of the same
+  scanner, another sequence of the same camera), the accepted instrument model, with its nuisance
+  values frozen, is applied to the second recording; the predictive χ there is the discovery
+  metric: a model of the instrument transfers, a model of the data does not.

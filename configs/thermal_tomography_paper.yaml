@@ -35,12 +35,22 @@ instance:
   bc_lateral: periodic
   bc_back: neumann           # robin for the PVC back face (App. A.5 / H.2)
   robin_h: 0.0
+  front_h: 0.0               # not in paper (front-face Robin coefficient; 0 = adiabatic)
   # initial condition (App. A.5): Gaussian post-flash; amplitude / widths not in paper
-  initial: gaussian
+  initial: gaussian          # flash (PVC) | pulse (a flash of finite length, recorded data)
   flash_amplitude: 100.0     # not in paper (surface range ≈ 90 is consistent with Tab. 7 PSNRs)
   flash_width_xy: 2.5        # not in paper
   flash_width_z: 0.2         # not in paper (w_z ≪ H; 0.1 triples the relative model error)
   flash_center: null         # domain centre
+  flash_energy: null         # initial: pulse only (null: the heat of the Gaussian layer)
+  flash_time_offset: null    # initial: pulse only (null: the layer of width flash_width_z)
+  flash_duration: 0.0        # initial: pulse only
+  flash_alpha: null          # initial: pulse only (null: alpha_init)
+  # solver depth cells and read-out (recorded data; the paper: uniform cells, front-cell read-out)
+  depth_grading: null        # front solver cell (unitless), cells growing towards the back
+  depth_cells: null          # solver depth cells with depth_grading (null: grid[-1])
+  depth_average: arithmetic  # field → solver cells that straddle field cells
+  readout: cell              # cell | surface (front-face temperature)
   # synthetic scenes (App. E.1)
   scene: homogeneous         # homogeneous | layered
   alpha_base_range: [0.1, 0.2]

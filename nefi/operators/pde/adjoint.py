@@ -20,6 +20,16 @@ backward sweep and differentiates the face conductances ``a_f(α)`` (harmonic me
 ``∂ᾱ/∂α_i = 2α_{i+1}²/(α_i+α_{i+1})²``) **once**; ``assembly="per_step"`` instead runs one small
 autograd graph (a VJP of ``α ↦ L(α)T^n``) per step — the literal Eq. (27), kept as a reference.
 
+Robin coefficients given as tensors (back face ``h``, front face ``h_f``) receive
+``dJ/dh = −(Δt / h̄) Σ_n Σ_face ν^n T^n`` from the same sweep (the sink ``β = h / Δz`` is linear in
+``h``; ``h̄ = Δz`` on a uniform grid). Steps of different sizes (``cfg.step_dt``) use the matrix
+``A_n = I − Δt_n L`` of each step in both sweeps and weight step ``n`` by ``Δt_n``.
+
+Non-uniform depth cells (``L = M⁻¹ K``, ``K`` symmetric, ``M = diag(h_k / h̄)``): ``Aᵀ = M A M⁻¹``,
+so the recurrence is solved for ``ν^n = M⁻¹ μ^n`` with the forward matrix,
+``A ν^n = ν^{n+1} + M⁻¹ ∂ℓ^n/∂T^n``; the gradient is ``dJ/dα = Δt Σ_n (ν^n)ᵀ ∂(K(α) T^n)/∂α``
+(the face products of ``ν`` against the conductances of ``K``) and ``dJ/dT^0 = M ν^1``.
+
 Memory: the forward stores the detached trajectory ``T^1..T^{N_t}`` (``O(N_g N_t)``); the
 backward keeps ``O(N_g)`` work arrays. Unlike back-propagation through the unrolled solver
 (``grad_mode="autograd"``, ``O(K N_g N_t)``), nothing from the ``K`` inner iterations is kept.
@@ -45,10 +55,11 @@ from .stencil import (
     _chebyshev_sweeps_roll,
     _jacobi_sweeps_roll,
     _use_flat,
+    check_depth_spacing,
     face_conductances,
 )
 
-SOLVERS = ("jacobi", "chebyshev", "cg")
+SOLVERS = ("jacobi", "chebyshev", "cg", "line")
 GRAD_MODES = ("adjoint", "autograd", "checkpoint")
 ASSEMBLY_MODES = ("fused", "per_step")
 
@@ -58,6 +69,7 @@ __all__ = [
     "SOLVERS",
     "HeatSolveConfig",
     "ImplicitEulerAdjoint",
+    "StepSystems",
     "implicit_euler_frames",
     "rollout",
     "solve_step",
@@ -70,7 +82,8 @@ class HeatSolveConfig:
     """Static description of an implicit-Euler heat solve (hashable, no tensors).
 
     Args:
-        spacing: physical cell size per grid axis (last axis = through-thickness z).
+        spacing: physical cell size per grid axis (last axis = through-thickness z; with
+            ``depth_spacing`` its last entry is the mean depth cell).
         dt: time step ``Δt`` (NeFTY Tab. 5: 0.05, aligned with the camera frame rate).
         n_steps: number of implicit-Euler steps ``N_t`` (Tab. 5: 100).
         obs_steps: sorted step indices whose front surface is observed; ``0`` is the initial
@@ -79,8 +92,12 @@ class HeatSolveConfig:
         face_mode: ``"harmonic"`` (Prop. 1) or ``"arithmetic"``.
         solver: inner linear solver, ``"jacobi"`` (Eq. 24), ``"chebyshev"`` (Chebyshev-accelerated
             Jacobi, :meth:`~nefi.operators.pde.stencil.ImplicitSystem.chebyshev_sweeps`: the same
-            accuracy with ≈ 2.5× fewer iterations at the Tab. 5 time step) or ``"cg"``.
-        inner_iters: Jacobi sweeps / Chebyshev iterations ``K`` per step (Tab. 5: 50 Jacobi).
+            accuracy with ≈ 2.5× fewer iterations at the Tab. 5 time step), ``"cg"`` or ``"line"``
+            (block Jacobi with exact depth-line solves,
+            :meth:`~nefi.operators.pde.stencil.ImplicitSystem.line_sweeps`: for cells much thinner
+            than wide, e.g. graded depth cells of a plate).
+        inner_iters: Jacobi sweeps / Chebyshev / line iterations ``K`` per step (Tab. 5: 50
+            Jacobi).
         cg_tol / cg_max_iter / cg_precond: CG relative tolerance, iteration cap and Jacobi
             preconditioning.
         assembly: adjoint gradient assembly, ``"fused"`` (default) or ``"per_step"``.
@@ -92,6 +109,11 @@ class HeatSolveConfig:
         stencil_backend: stencil implementation, ``"auto"`` (flat padded layout for the
             gradient-free adjoint solves, ``torch.roll`` reference under autograd), ``"flat"`` or
             ``"roll"`` (see :mod:`~nefi.operators.pde.stencil`).
+        depth_spacing: thicknesses of the depth cells (non-uniform depth grid, see
+            :class:`~nefi.operators.pde.stencil.DiffusionStencil`); ``None`` = uniform.
+        step_dt: the size of every implicit step (``n_steps`` entries) when they differ (e.g.
+            short steps right after a flash); ``None``: all steps are ``dt``. Each distinct size
+            has its own system ``A = I − Δt_n L(α)`` (:class:`StepSystems`).
     """
 
     spacing: tuple[float, ...]
@@ -109,8 +131,17 @@ class HeatSolveConfig:
     compile: bool = False
     compile_mode: str | None = None
     stencil_backend: str = "auto"
+    depth_spacing: tuple[float, ...] | None = None
+    step_dt: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.step_dt is not None:
+            steps = tuple(float(s) for s in self.step_dt)
+            if len(steps) != int(self.n_steps) or not all(s > 0 for s in steps):
+                raise ConfigError(f"step_dt needs {self.n_steps} positive step sizes")
+            object.__setattr__(self, "step_dt", None if len(set(steps)) == 1 else steps)
+            if len(set(steps)) == 1:
+                object.__setattr__(self, "dt", steps[0])
         if self.solver not in SOLVERS:
             raise ConfigError(f"unknown inner solver {self.solver!r}; use one of {SOLVERS}")
         if self.stencil_backend not in STENCIL_BACKENDS:
@@ -127,20 +158,91 @@ class HeatSolveConfig:
         if list(obs) != sorted(set(obs)):
             raise ConfigError("obs_steps must be sorted and unique")
         object.__setattr__(self, "obs_steps", obs)
+        object.__setattr__(self, "depth_spacing", check_depth_spacing(self.depth_spacing, bc=None))
+        if self.depth_spacing is not None and self.bc.periodic(self.bc.ndim - 1):
+            raise ConfigError("non-uniform depth cells need a non-periodic last (depth) axis")
 
     @property
     def ndim(self) -> int:
         return len(self.spacing)
 
-    def stencil(self, alpha: torch.Tensor) -> DiffusionStencil:
+    @property
+    def depth_mean(self) -> float:
+        """Mean depth cell thickness ``h̄`` (``Δz`` on a uniform grid)."""
+        if self.depth_spacing is None:
+            return float(self.spacing[-1])
+        return sum(self.depth_spacing) / len(self.depth_spacing)
+
+    def step(self, n: int) -> float:
+        """Size of implicit step ``n`` (``1..n_steps``)."""
+        return self.dt if self.step_dt is None else self.step_dt[n - 1]
+
+    def stencil(
+        self,
+        alpha: torch.Tensor,
+        robin_h: float | torch.Tensor | None = None,
+        front_h: float | torch.Tensor | None = None,
+    ) -> DiffusionStencil:
+        """The stencil of ``L(α)``; ``robin_h`` / ``front_h`` override the coefficients of
+        ``bc`` (tensors stay differentiable)."""
         return DiffusionStencil(
-            alpha, self.spacing, self.bc, self.face_mode, backend=self.stencil_backend
+            alpha,
+            self.spacing,
+            self.bc,
+            self.face_mode,
+            robin_h,
+            backend=self.stencil_backend,
+            front_h=front_h,
+            depth_spacing=self.depth_spacing,
         )
 
 
 def surface(T: torch.Tensor) -> torch.Tensor:
     """Observed front surface: the first slice along the last (through-thickness) axis."""
     return T[..., 0]
+
+
+class StepSystems:
+    """The implicit systems ``A = I − Δt_n L(α)`` of a rollout with steps of different sizes
+    (``cfg.step_dt``): one :class:`ImplicitSystem` per distinct size, built lazily from one
+    stencil. ``systems(n)`` is the system of step ``n``; with equal steps it always returns
+    ``first``."""
+
+    def __init__(
+        self,
+        stencil: DiffusionStencil | None,
+        cfg: HeatSolveConfig,
+        first: ImplicitSystem | None = None,
+    ) -> None:
+        self.stencil, self.cfg = stencil, cfg
+        self._by_dt: dict[float, ImplicitSystem] = {}
+        if first is not None:
+            self._by_dt[float(first.dt) if cfg.step_dt is not None else cfg.dt] = first
+
+    def __call__(self, n: int) -> ImplicitSystem:
+        dt = self.cfg.step(n)
+        hit = self._by_dt.get(dt)
+        if hit is None:
+            if self.stencil is None:  # pragma: no cover - internal
+                raise ConfigError("no stencil to build the system of a new step size")
+            hit = self._by_dt[dt] = self.stencil.system(dt)
+        return hit
+
+    @property
+    def mass(self) -> torch.Tensor | None:
+        first = next(iter(self._by_dt.values()), None)
+        if first is not None:
+            return first.mass
+        return None if self.stencil is None else self.stencil.mass
+
+
+def _step_systems(system, cfg: HeatSolveConfig, alpha, robin_h, front_h) -> StepSystems:
+    if isinstance(system, StepSystems):
+        return system
+    if system is None:
+        st = cfg.stencil(alpha, robin_h, front_h)
+        return StepSystems(st, cfg, st.system(cfg.dt) if cfg.step_dt is None else None)
+    return StepSystems(getattr(system, "stencil", None), cfg, system)
 
 
 #: ``iters`` fused Jacobi sweeps ``x ← D⁻¹b + Σ_j W_j ⊙ shift_j(x)`` (NeFTY Eq. 24), ``torch.roll``
@@ -180,10 +282,14 @@ def solve_step(
     The Jacobi path uses the fused sweep ``x ← D⁻¹b + Σ_j W_j ⊙ shift_j(x)`` (identical to
     NeFTY Eq. 24, ``x ← D⁻¹(b − R x)``, with one fewer tensor op per sweep) on the flat padded
     layout (:meth:`ImplicitSystem.jacobi_sweeps`); ``"chebyshev"`` accelerates the same sweeps
-    (:meth:`ImplicitSystem.chebyshev_sweeps`). With ``cfg.compile`` the gradient-free sweeps run
-    through ``torch.compile`` (the ``torch.roll`` reference, which inductor fuses per sweep).
+    (:meth:`ImplicitSystem.chebyshev_sweeps`); ``"line"`` solves every depth line exactly
+    (:meth:`ImplicitSystem.line_sweeps`). With ``cfg.compile`` the gradient-free Jacobi /
+    Chebyshev sweeps run through ``torch.compile`` (the ``torch.roll`` reference, which inductor
+    fuses per sweep). On non-uniform depth cells CG runs on the symmetric ``M A x = M b``.
     """
     x = b if x0 is None else x0
+    if cfg.solver == "line":
+        return system.line_sweeps(b, x, cfg.inner_iters)
     if cfg.solver in ("jacobi", "chebyshev"):
         if cfg.compile and not torch.is_grad_enabled():
             fn = _compiled_sweeps(cfg.compile_mode, cfg.solver)
@@ -209,13 +315,24 @@ def solve_step(
         if cfg.solver == "jacobi":
             return system.jacobi_sweeps(b, x, cfg.inner_iters)
         return system.chebyshev_sweeps(b, x, cfg.inner_iters)
-    x, _ = conjugate_gradient(
-        system.apply,
-        b,
+    m = getattr(system, "mass", None)
+    if m is None:
+        x, _ = conjugate_gradient(
+            system.apply,
+            b,
+            x,
+            tol=cfg.cg_tol,
+            max_iter=cfg.cg_max_iter,
+            precond=system.diag if cfg.cg_precond else None,
+        )
+        return x
+    x, _ = conjugate_gradient(  # M A is symmetric positive definite
+        lambda v: m * system.apply(v),
+        m * b,
         x,
         tol=cfg.cg_tol,
         max_iter=cfg.cg_max_iter,
-        precond=system.diag if cfg.cg_precond else None,
+        precond=m * system.diag if cfg.cg_precond else None,
     )
     return x
 
@@ -229,7 +346,9 @@ def rollout(
     residuals: bool = False,
     step_fn: Callable | None = None,
     n_steps: int | None = None,
-    system: ImplicitSystem | None = None,
+    system: ImplicitSystem | StepSystems | None = None,
+    robin_h: float | torch.Tensor | None = None,
+    front_h: float | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[float] | None]:
     """Run the implicit-Euler recurrence (NeFTY Eq. 8) and collect the observed surface frames.
 
@@ -244,15 +363,15 @@ def rollout(
         step_fn: optional per-step solve override.
         n_steps: number of steps to run (default: up to the last observed step; later states
             cannot influence the observations).
-        system: a prebuilt ``cfg.stencil(alpha).system(cfg.dt)`` (the adjoint reuses it for the
-            backward sweep).
+        system: a prebuilt ``cfg.stencil(alpha).system(cfg.dt)`` or :class:`StepSystems` (the
+            adjoint reuses it for the backward sweep).
+        robin_h / front_h: Robin coefficients overriding ``cfg.bc`` (floats or tensors).
 
     Returns:
         ``(frames, states, residuals)``: frames ``(n_obs, *surface)``; states ``(n_steps, *grid)``
         or ``None``; residual list or ``None``.
     """
-    if system is None:
-        system = cfg.stencil(alpha).system(cfg.dt)
+    systems = _step_systems(system, cfg, alpha, robin_h, front_h)
     obs = set(cfg.obs_steps)
     frames = [surface(T0)] if 0 in obs else []
     states = [] if keep_states else None
@@ -261,6 +380,7 @@ def rollout(
     last = max(cfg.obs_steps) if n_steps is None else max(int(n_steps), max(cfg.obs_steps))
     for n in range(1, last + 1):
         b = T
+        system = systems(n)
         T = solve_step(system, b, b, cfg) if step_fn is None else step_fn(system, b, b)
         if res is not None:
             with torch.no_grad():
@@ -277,26 +397,52 @@ def rollout(
     )
 
 
+def _needs(ctx, i: int) -> bool:
+    """``ctx.needs_input_grad[i]``, False for inputs that were not passed."""
+    return len(ctx.needs_input_grad) > i and bool(ctx.needs_input_grad[i])
+
+
+def _coefficient_grad(s: torch.Tensor, h: torch.Tensor, scale: float) -> torch.Tensor:
+    """``dJ/dh = scale · Σ ν T`` over the face cells, reduced to the shape of ``h`` (0-d or a
+    map of the in-plane shape)."""
+    g = s * scale
+    g = g.sum() if h.ndim == 0 else g.sum_to_size(h.shape)
+    return g.to(dtype=h.dtype, device=h.device)
+
+
 class ImplicitEulerAdjoint(torch.autograd.Function):
     """Discrete adjoint of the implicit-Euler heat solve (NeFTY Eq. 10–11, App. D.3 Eq. 25–27).
 
-    ``ImplicitEulerAdjoint.apply(alpha, T0, cfg) -> frames`` with ``frames`` the stacked front
-    surfaces at ``cfg.obs_steps``. Forward stores only the detached trajectory; backward runs
-    ``A μ^n = μ^{n+1} + ∂ℓ^n/∂T^n`` backwards in time with the same inner solver and returns
-    ``dJ/dα = Δt Σ_n (μ^n)ᵀ ∂(L(α)T^n)/∂α`` and ``dJ/dT^0 = μ^1``. Not twice differentiable.
+    ``ImplicitEulerAdjoint.apply(alpha, T0, cfg[, robin_h, front_h]) -> frames`` with ``frames``
+    the stacked front surfaces at ``cfg.obs_steps``. Forward stores only the detached trajectory;
+    backward runs ``A μ^n = μ^{n+1} + ∂ℓ^n/∂T^n`` backwards in time with the same inner solver
+    (for ``ν = M⁻¹ μ`` on non-uniform depth cells, see the module docstring) and returns
+    ``dJ/dα = Δt Σ_n (μ^n)ᵀ ∂(L(α)T^n)/∂α``, ``dJ/dT^0 = μ^1`` and, for tensor Robin
+    coefficients, ``dJ/dh``. Not twice differentiable.
     """
 
     @staticmethod
-    def forward(ctx, alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig) -> torch.Tensor:
+    def forward(
+        ctx,
+        alpha: torch.Tensor,
+        T0: torch.Tensor,
+        cfg: HeatSolveConfig,
+        robin_h: torch.Tensor | None = None,
+        front_h: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         with torch.no_grad():
             alpha_d, T0_d = alpha.detach(), T0.detach()
-            need_states = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
-            system = cfg.stencil(alpha_d).system(cfg.dt)
-            frames, states, _ = rollout(alpha_d, T0_d, cfg, keep_states=need_states, system=system)
+            hb = robin_h.detach() if torch.is_tensor(robin_h) else robin_h
+            hf = front_h.detach() if torch.is_tensor(front_h) else front_h
+            need_h = _needs(ctx, 3) or _needs(ctx, 4)
+            need_states = ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or need_h
+            systems = _step_systems(None, cfg, alpha_d, hb, hf)
+            frames, states, _ = rollout(alpha_d, T0_d, cfg, keep_states=need_states, system=systems)
         ctx.cfg = cfg
-        # the backward solves with the same matrix (Aᵀ = A): keep the O(N_g) system tensors
-        # instead of rebuilding the face conductances from α
-        ctx.system = system if need_states else None
+        ctx.coefficients = (hb, hf)
+        # the backward solves with the same matrices (Aᵀ = A, or A for ν on non-uniform cells):
+        # keep the O(N_g) system tensors instead of rebuilding the face conductances from α
+        ctx.system = systems if need_states else None
         if states is None:  # no input needs a gradient (only reachable via direct .apply)
             states = torch.empty(0, *alpha_d.shape, dtype=alpha_d.dtype, device=alpha_d.device)
         # the detached trajectory T^1..T^{n_last}: O(N_g N_t). Saved as a regular saved tensor so
@@ -310,67 +456,104 @@ class ImplicitEulerAdjoint(torch.autograd.Function):
         cfg: HeatSolveConfig = ctx.cfg
         alpha, states = ctx.saved_tensors
         need_alpha, need_T0 = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        need_hb, need_hf = _needs(ctx, 3), _needs(ctx, 4)
+        hb, hf = ctx.coefficients
         grid = tuple(alpha.shape)
-        system = ctx.system
-        if system is None:  # pragma: no cover - defensive (forward always stores it)
-            system = cfg.stencil(alpha).system(cfg.dt)
+        systems = ctx.system
+        if systems is None:  # pragma: no cover - defensive (forward always stores it)
+            systems = _step_systems(None, cfg, alpha, hb, hf)
         ctx.system = None
+        mass = systems.mass  # None on a uniform grid: ν = μ
         g_step = dict(zip(cfg.obs_steps, grad_frames.unbind(0)))
+        lateral = grid[:-1]
 
         fused = cfg.assembly == "fused"
         acc: _FaceProducts | None = None
-        grad_alpha = None
-        a_leaf = stencil_g = None
-        if need_alpha:
-            if fused:
-                acc = _FaceProducts(grid, alpha, cfg.stencil_backend)
-            else:
-                grad_alpha = torch.zeros_like(alpha)
-                with torch.enable_grad():
-                    a_leaf = alpha.detach().requires_grad_(True)
-                    stencil_g = cfg.stencil(a_leaf)
+        grads_ps: list[torch.Tensor] | None = None
+        leaves: list[torch.Tensor] = []
+        stencil_g = None
+        if need_alpha and fused:
+            acc = _FaceProducts(grid, alpha, cfg.stencil_backend)
+        if not fused and (need_alpha or need_hb or need_hf):
+            with torch.enable_grad():
+                a_leaf = alpha.detach().requires_grad_(need_alpha)
+                hb_leaf = hb.detach().requires_grad_(True) if need_hb else hb
+                hf_leaf = hf.detach().requires_grad_(True) if need_hf else hf
+                stencil_g = cfg.stencil(a_leaf, hb_leaf, hf_leaf)
+            leaves = [
+                t for t, need in ((a_leaf, need_alpha), (hb_leaf, need_hb), (hf_leaf, need_hf))
+                if need
+            ]  # fmt: skip
+            grads_ps = [torch.zeros_like(t) for t in leaves]
+        kw = {"device": alpha.device, "dtype": alpha.dtype}
+        s_back = torch.zeros(lateral, **kw) if need_hb and fused else None
+        s_front = torch.zeros(lateral, **kw) if need_hf and fused else None
+        inv_m0 = None if mass is None else 1.0 / mass[0]
 
-        mu_next: torch.Tensor | None = None
+        nu_next: torch.Tensor | None = None
         last = max(n for n in cfg.obs_steps)  # μ^n = 0 for every n after the last observation
         for n in range(last, 0, -1):
-            rhs = (
-                torch.zeros(grid, device=alpha.device, dtype=alpha.dtype)
-                if mu_next is None
-                else mu_next.clone()
-            )
             if n in g_step:
-                rhs[..., 0] += g_step[n]
-            mu = solve_step(system, rhs, rhs, cfg)  # Aᵀ = A (App. D.2 / D.3)
-            if need_alpha:
-                Tn = states[n - 1]
-                if acc is not None:
-                    acc.add(mu, Tn)
+                rhs = torch.zeros(grid, **kw) if nu_next is None else nu_next.clone()
+                if inv_m0 is None:
+                    rhs[..., 0] += g_step[n]
                 else:
-                    with torch.enable_grad():
-                        (g,) = torch.autograd.grad(
-                            stencil_g.apply(Tn), a_leaf, grad_outputs=mu, retain_graph=True
-                        )
-                    grad_alpha.add_(g, alpha=cfg.dt)
-            mu_next = mu
+                    rhs[..., 0] += g_step[n] * inv_m0
+            else:  # the solvers never write into their right-hand side
+                rhs = torch.zeros(grid, **kw) if nu_next is None else nu_next
+            nu = solve_step(systems(n), rhs, rhs, cfg)  # Aᵀ = A (App. D.2 / D.3); ν: A
+            Tn = states[n - 1] if need_alpha or need_hb or need_hf else None
+            w = cfg.step(n) / cfg.dt  # 1 with equal steps: the products are scaled by Δt below
+            if acc is not None:
+                acc.add(nu, Tn, w)
+            if s_back is not None:
+                s_back.addcmul_(nu[..., -1], Tn[..., -1], value=w)
+            if s_front is not None:
+                s_front.addcmul_(nu[..., 0], Tn[..., 0], value=w)
+            if stencil_g is not None:
+                with torch.enable_grad():
+                    gs = torch.autograd.grad(
+                        stencil_g.apply(Tn),
+                        leaves,
+                        grad_outputs=nu if mass is None else nu * mass,
+                        retain_graph=True,
+                    )
+                for buf, g in zip(grads_ps, gs):
+                    buf.add_(g, alpha=cfg.step(n))
+            nu_next = nu
 
+        grad_alpha = grad_hb = grad_hf = None
+        if grads_ps is not None:
+            it = iter(grads_ps)
+            grad_alpha = next(it) if need_alpha else None
+            grad_hb = next(it) if need_hb else None
+            grad_hf = next(it) if need_hf else None
         if acc is not None:
             S = acc.result()
             with torch.enable_grad():
                 a_leaf = alpha.detach().requires_grad_(True)
-                conds = face_conductances(a_leaf, cfg.spacing, cfg.bc, cfg.face_mode)
+                conds = face_conductances(
+                    a_leaf, cfg.spacing, cfg.bc, cfg.face_mode, cfg.depth_spacing
+                )
                 obj = -cfg.dt * sum((c * s).sum() for c, s in zip(conds, S))
                 (grad_alpha,) = torch.autograd.grad(obj, a_leaf)
+        # the sinks of the symmetric form are h / h̄ on the face cells: dJ/dh = −Δt/h̄ Σ ν T
+        scale = -cfg.dt / cfg.depth_mean
+        if s_back is not None:
+            grad_hb = _coefficient_grad(s_back, hb, scale)
+        if s_front is not None:
+            grad_hf = _coefficient_grad(s_front, hf, scale)
 
         grad_T0 = None
         if need_T0:
-            grad_T0 = (
-                mu_next.clone()
-                if mu_next is not None
-                else torch.zeros(grid, device=alpha.device, dtype=alpha.dtype)
-            )
+            if nu_next is None:
+                grad_T0 = torch.zeros(grid, **kw)
+            else:
+                grad_T0 = nu_next.clone() if mass is None else nu_next * mass  # μ^1 = M ν^1
             if 0 in g_step:
                 grad_T0[..., 0] += g_step[0]
-        return grad_alpha, grad_T0, None
+        grads = (grad_alpha, grad_T0, None, grad_hb, grad_hf)
+        return grads[: len(ctx.needs_input_grad)]
 
 
 def _fdiff(x: torch.Tensor, axis: int) -> torch.Tensor:
@@ -407,10 +590,11 @@ class _FaceProducts:
         self.vm = [lay.neighbor(self.Pm, 2 * ax) for ax in range(len(grid))]  # +e_ax
         self.vt = [lay.neighbor(self.Pt, 2 * ax) for ax in range(len(grid))]
 
-    def add(self, mu: torch.Tensor, T: torch.Tensor) -> None:
+    def add(self, mu: torch.Tensor, T: torch.Tensor, weight: float = 1.0) -> None:
+        """``S_a += weight · (Δ_a μ)(Δ_a T)`` (``weight``: the step's ``Δt_n / Δt``)."""
         if not self.flat:
             for ax in range(len(self.S)):
-                self.S[ax].addcmul_(_fdiff(mu, ax), _fdiff(T, ax))
+                self.S[ax].addcmul_(_fdiff(mu, ax), _fdiff(T, ax), value=weight)
             return
         lay = self.lay
         torch.index_select(mu.reshape(-1), 0, lay.pad_from_grid, out=self.Pm)
@@ -418,7 +602,7 @@ class _FaceProducts:
         for ax in range(len(self.S)):
             torch.sub(self.vm[ax], self.cm, out=self.dm)
             torch.sub(self.vt[ax], self.ct, out=self.dt)
-            self.S[ax].addcmul_(self.dm, self.dt)
+            self.S[ax].addcmul_(self.dm, self.dt, value=weight)
 
     def result(self) -> list[torch.Tensor]:
         """``S_a`` on the grid."""
@@ -432,6 +616,8 @@ def implicit_euler_frames(
     T0: torch.Tensor,
     cfg: HeatSolveConfig,
     grad_mode: str = "adjoint",
+    robin_h: float | torch.Tensor | None = None,
+    front_h: float | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Observed surface frames of the implicit-Euler heat solve with the chosen gradient mode.
 
@@ -443,20 +629,33 @@ def implicit_euler_frames(
             through the unrolled inner solver, ``O(K N_g N_t)`` memory — reference) or
             ``"checkpoint"`` (``torch.utils.checkpoint`` per time step: recompute the inner
             iterations of one step during backward).
+        robin_h / front_h: back- / front-face Robin coefficients overriding ``cfg.bc``; tensors
+            (0-d or of the in-plane shape) receive gradients in every mode.
     """
     if grad_mode not in GRAD_MODES:
         raise ConfigError(f"unknown grad_mode {grad_mode!r}; use one of {GRAD_MODES}")
-    if not torch.is_grad_enabled() or not (alpha.requires_grad or T0.requires_grad):
+    hs = [h for h in (robin_h, front_h) if torch.is_tensor(h)]
+    if not torch.is_grad_enabled() or not (
+        alpha.requires_grad or T0.requires_grad or any(h.requires_grad for h in hs)
+    ):
         with torch.no_grad():
-            return rollout(alpha, T0, cfg)[0]
+            return rollout(alpha, T0, cfg, robin_h=robin_h, front_h=front_h)[0]
     if grad_mode == "adjoint":
-        return ImplicitEulerAdjoint.apply(alpha, T0, cfg)
+        if robin_h is None and front_h is None:
+            return ImplicitEulerAdjoint.apply(alpha, T0, cfg)
+        return ImplicitEulerAdjoint.apply(alpha, T0, cfg, robin_h, front_h)
     if grad_mode == "autograd":
-        return rollout(alpha, T0, cfg)[0]
-    return _checkpointed(alpha, T0, cfg)
+        return rollout(alpha, T0, cfg, robin_h=robin_h, front_h=front_h)[0]
+    return _checkpointed(alpha, T0, cfg, robin_h, front_h)
 
 
-def _checkpointed(alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig) -> torch.Tensor:
+def _checkpointed(
+    alpha: torch.Tensor,
+    T0: torch.Tensor,
+    cfg: HeatSolveConfig,
+    robin_h: float | torch.Tensor | None = None,
+    front_h: float | torch.Tensor | None = None,
+) -> torch.Tensor:
     from torch.utils.checkpoint import checkpoint
 
     def step_fn(system: ImplicitSystem, b: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
@@ -465,12 +664,12 @@ def _checkpointed(alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig) -
         n_off = len(system.offdiag)
 
         def run(b_: torch.Tensor, diag_: torch.Tensor, *off: torch.Tensor) -> torch.Tensor:
-            sys_ = _SystemView(system.ndim, diag_, list(off[:n_off]), system.backend)
+            sys_ = _SystemView(system.ndim, diag_, list(off[:n_off]), system.backend, system.mass)
             return solve_step(sys_, b_, b_, cfg)
 
         return checkpoint(run, b, *tensors, use_reentrant=False)
 
-    return rollout(alpha, T0, cfg, step_fn=step_fn)[0]
+    return rollout(alpha, T0, cfg, step_fn=step_fn, robin_h=robin_h, front_h=front_h)[0]
 
 
 class _SystemView(ImplicitSystem):
@@ -482,11 +681,13 @@ class _SystemView(ImplicitSystem):
         diag: torch.Tensor,
         offdiag: Sequence[torch.Tensor],
         backend: str = "auto",
+        mass: torch.Tensor | None = None,
     ) -> None:
         self.ndim = ndim
         self.diag = diag
         self.offdiag = list(offdiag)
         self.inv_diag = 1.0 / diag
+        self.mass = mass
         self._jacobi_w = None
         self._flat = {}
         self.backend = backend

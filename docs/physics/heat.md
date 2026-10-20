@@ -36,12 +36,22 @@ $$
 | `"jacobi"` (default) | `K` warm-started sweeps, `K = 50` in the paper configuration (NeFTY Eq. 24) | reproducing the paper |
 | `"chebyshev"` (opt-in) | Chebyshev acceleration of the same sweeps, Gershgorin bound, no host sync | the paper's accuracy with 20 instead of 50 sweeps |
 | `"cg"` | Jacobi-preconditioned conjugate gradients with a tolerance | verification and tight tolerances |
+| `"line"` (opt-in) | an exact solve along every depth column (one batched dense inverse per step size) plus `K` lateral block-Jacobi iterations | cells much thinner than wide, e.g. graded depth cells of a plate: 2 iterations instead of tens |
 
 Every sweep runs on a flat padded layout: one gather refills the periodic ghost cells, then six
 in-place multiply-adds on contiguous views — 7 kernels per sweep instead of 12, with the same
 numbers to float rounding. `compile_solver=True` (on in `configs/thermal_tomography_paper.yaml`)
 fuses each sweep further with `torch.compile`. Measurements and CUDA estimates:
 [Performance § Heat solver](../performance.md#heat-solver-nefty).
+
+## Options for recorded data
+
+All off by default: graded depth cells (`depth_grading` / `depth_spacing`, the field stays on the
+domain's grid), steps of different sizes (`substeps` per frame interval), Robin coefficients of
+the back and front faces as differentiable call arguments (`robin_h=`, `front_h=`), a flash of
+finite length with a differentiable `time_offset` (`FlashPulse`), an in-plane `amplitude=` map
+and the front-face read-out `readout="surface"`. Call conventions, units and validation:
+[Solver options for recorded data](../instances/thermal_tomography.md#solver-options-for-recorded-data).
 
 ## Discrete adjoint
 

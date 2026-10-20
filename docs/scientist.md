@@ -143,7 +143,7 @@ list with line numbers.
 |---|---|
 | `PARAMS` | nuisance parameters estimated jointly with the field: `{"init", "min", "max", "log"}`, at most 12. Each is optimized through a sigmoid on its box (log space with `log: True`), so it never leaves the bracket; estimates are reported in natural units. |
 | `PRIOR` | what is known about the unknown, e.g. `"nonnegative + piecewise_constant"` |
-| `NOISE` | `"auto"` or `"gaussian"` (least squares, σ known or estimated, stopping at the noise floor RMSE ≤ σ), `"poisson"` (Poisson likelihood for counts, stopping once the mean Poisson deviance per fitted entry reaches 1), `"robust"` (Huber, no stop) or a known σ; the noise-floor stops wait until the annealing of the field has finished |
+| `NOISE` | `"auto"` or `"gaussian"` (least squares, σ known or estimated, stopping at the noise floor RMSE ≤ σ; `"auto"` takes the noise model a task states), `"poisson"` (Poisson likelihood for counts, stopping once the mean Poisson deviance per fitted entry reaches 1), `"robust"` (Huber, no stop), a known σ, or signal-dependent noise as a dict of fixed numbers: `{"kind": "affine", "a": a, "b": b}` (σ = a + b·\|prediction\|) or `{"kind": "poisson_gaussian", "gain": g, "read": r}` (σ² = g·max(prediction, 0) + r²) — weighted least squares with σ per entry from the data, stopping at a mean (residual / σ)² of 1, and χ with σ of the prediction; the noise-floor stops wait until the annealing of the field has finished |
 | `REPRESENTATION` | `"neural"`, `"hash"`, `"grid"` or `"lowrank"` |
 | `BUDGET` | optional: `"quick"`, `"default"`, `"thorough"` or steps; it can only lower the task budget (omitted: the task budget) |
 
@@ -162,7 +162,9 @@ Each experiment wraps `forward` and its parameters in
 
 | field | meaning |
 |---|---|
-| `chi_fit`, `chi_holdout` | RMSE / σ on the fitted and on the held-out entries. σ is known or estimated from all observed entries; with `NOISE = "poisson"` each entry uses σ = √prediction. |
+| `chi_fit`, `chi_holdout` | RMSE / σ on the fitted and on the held-out entries. σ is known or estimated from all observed entries; with `NOISE = "poisson"` each entry uses σ = √prediction, with a signal-dependent `NOISE` dict its σ at the prediction. A single global σ overestimates χ when the noise grows with the signal. |
+| `sigma_data` | the noise level of the data themselves (known or estimated), the same for every model |
+| `chi_by_slice` | with a hold-out of whole slices (projections, frames): χ of every held-out slice and of the fitted ones, so `chi_holdout` reads as the prediction of slices the fit never saw |
 | `residual.mean`, `std`, `skew`, `kurtosis`, `frac_beyond_3sigma` | moments of the residual `data − prediction` in units of σ (fitted entries) |
 | `residual.lag1_autocorr` | normalized lag-1 autocorrelation along each axis (≈ 0 when white) |
 | `residual.low_freq_fraction`, `low_freq_white`, `low_freq_excess` | residual energy below a quarter of the Nyquist frequency, its white-noise value, and the excess in [0, 1] |
@@ -185,7 +187,7 @@ min and max of every slice of multi-frame data.
 Residual signatures the agent is taught to use: a smooth, low-frequency residual means a
 missing smooth effect (background, illumination); a residual correlated with the prediction, a
 gain or a nonlinearity; a residual concentrated at edges, blur or geometry; a constant bias, an
-offset; a residual magnitude growing with the signal, Poisson noise.
+offset; a residual magnitude growing with the signal, Poisson or other signal-dependent noise.
 
 ## The loop
 
@@ -297,8 +299,32 @@ nefi scientist-bench --tasks real_pvc_thermography --conditions literal,oracle -
 ```
 
 Real tasks are registered like the simulated ones but are not in the default grid
-(`nefi.scientist.bench.tasks.REAL_TASK_NAMES`; name them with `--tasks`). The report gives them
-their own table, where the `oracle` condition is the task's expert reference model.
+(`nefi.scientist.bench.tasks.REAL_TASK_NAMES`; name them with `--tasks`). Their hold-out is whole
+slices — every 6th projection of a CT scan, three of the twelve frames of the thermography movie
+— so `chi_holdout` measures how well a model predicts data it never saw, and the benchmark's
+`predictive_chi` scores that prediction for every condition with the same data-derived σ (a
+model's own noise declaration cannot move it). Agent conditions get 12 experiments on a real
+task (`real_scientist` is the scientist with 12 everywhere), and the task prompt states the goal:
+beat the methods practitioners publish for such data on the predictive hold-out and on the
+dataset's labels.
+
+Those methods are fixed conditions of the benchmark (`nefi.scientist.bench.human`), run as
+published on the fitted entries only and scored like the agents' models: for CT `fbp`
+(filtered back-projection of the log-transformed data, nominal geometry), `tikhonov` (the
+datasets' own Tikhonov script: α = 10, conjugate gradients with MATLAB `pcg` defaults) and
+`tv_nominal` (non-negative TV-regularized least squares, nominal geometry, the weight by
+cross-validation inside the fitted projections); for thermography `nefty_app_h` (the NeFTY
+App. H model as published), `ppt` (pulsed phase thermography) and `tsr` (thermographic signal
+reconstruction). The report gives real tasks their own tables — every condition, with the
+`oracle` condition shown as `reference` (the task's hand-built reference model), and a
+`human_baselines` table with the definition and citation of each method:
+
+```bash
+nefi scientist-bench --tasks real_walnut_ct,real_lotus_ct,real_pvc_thermography \
+    --conditions literal,fbp,tikhonov,tv_nominal,nefty_app_h,ppt,tsr,oracle --seeds 3 \
+    --out runs/bench_real
+```
+
 `tasks.data_root(...)` resolves paths under `NEFI_DATA` and `tasks.data_available(...)` checks
 for them.
 
@@ -317,20 +343,36 @@ pixels, and 12 frames between 0 and 36 s after the first frame after the flash, 
 log-spaced. The values stay raw counts. The unknown is the diffusivity on a 32 × 32 × 16 grid in
 the unitless (Fourier-number) form of the
 [thermal-tomography instance](instances/thermal_tomography.md), and the brief hands over the
-heat solver and the conversion helpers (`PhysicalScales`).
+heat solver and the conversion helpers (`PhysicalScales`): first the plain solver call, then its
+[options for recorded data](instances/thermal_tomography.md#solver-options-for-recorded-data)
+(graded depth cells, sub-step counts per second, the depth-line solver, a flash of finite length
+with a time offset, Robin coefficients of both faces and an in-plane amplitude map as
+differentiable call arguments, the front-face read-out) with their call conventions, without
+saying which of them the recording needs.
 
 | known (in the brief) | not stated (the instrument's own physics) |
 |---|---|
-| plate size and thickness, frame rate, pixel scale (100 mm span 186 camera pixels), frame times, the handbook diffusivity of PVC, that values are raw counts, the solver call | the count offset (about 7800 counts, with a ±25-count camera pattern), the gain from temperature to counts, heat lost through the faces, the in-plane boundary of a cropped window, the ±8 % uneven flash and its timing, the camera blur |
+| plate size and thickness, frame rate, pixel scale (100 mm span 186 camera pixels), frame times, the handbook diffusivity of PVC, that values are raw counts, the solver call and its options | the count offset (about 7800 counts, with a ±25-count camera pattern), the gain from temperature to counts, heat lost through the faces, the in-plane boundary of a cropped window, the ±8 % uneven flash and its timing, the camera blur |
 
-The expert model is NeFTY App. H through `pvc_overrides` (a convective Robin back face,
-zero-flux in-plane boundaries of the cropped window) with the instrument's smooth fields: raw
-counts = an offset surface + gain × a flash profile × the solver's front-face temperature, both
+The reference model (the `oracle` condition) is NeFTY App. H through `pvc_overrides` (a
+convective Robin back face, zero-flux in-plane boundaries of the cropped window) with the
+instrument's smooth fields, on the brief's second solver: raw counts = an offset surface + gain ×
+the front-face temperature of a flash that starts a fitted delay before the first frame, its
+lamp profile entering the initial temperature, with a fitted back-face coefficient, both
 surfaces quadratic in the in-plane coordinates and started at the cold image and the first
-frame of the recording. Over seeds 0–2 it reaches a 2-D IoU of 0.38 ± 0.07 (Dice 0.55, 8 or 9
-of the ten holes found, χ_holdout 3.3–3.7), the literal model 0 (χ_holdout ≈ 2700); without the
-two surfaces (App. H as published) the expert finds 3 holes. One experiment takes about twice
-as long as the simulated thermal task (3.5 minutes on a shared GPU). The score
+frame of the recording. Over seeds 0–2 it reaches χ_holdout 1.33–1.45 on the three held-out
+frames, a bulk diffusivity at the stated value (the delay it fits, 0.164–0.168 s, matches the
+recording's cooling law) and a 2-D IoU of 0.27 (Dice 0.43, 7 or 8 of the ten holes found). The
+previous reference, the same surfaces on the plain solver (`hidden.extra["uniform_reference_source"]`),
+fits less well (χ_holdout 3.2–4.0, a bulk diffusivity twice the stated value) but scores a
+higher footprint (IoU 0.34–0.43, Dice 0.51–0.60, 8 or 9 holes): the very shallow 15-mm hole,
+at the resolution of the 0.31-mm depth cells, is where the two differ. The literal model scores 0
+(χ_holdout ≈ 2700); without the two surfaces (App. H as published) the previous reference finds
+3 holes. Of the published methods (the human baselines), pulsed phase thermography on the nine
+fitted frames finds all ten holes (IoU 0.51, Dice 0.68, recall 0.99), more than any fitted
+diffusivity; TSR finds 9 at IoU 0.11, and the `nefty_app_h` condition 3 (IoU 0.16, predictive χ
+3.0). One experiment takes about twice as long as the simulated thermal task (3.5 to 4
+minutes on a shared GPU; ≈ 25 minutes on a GPU fully loaded by other jobs). The score
 (`pvc_defects`) projects the recovered diffusivity to a 2-D
 defect footprint with the App. H.3 rule and compares it with the dataset's mask on the data
 grid: `iou_2d`, `dice_2d`, precision, recall and the number of the ten holes found. The rubric
@@ -373,15 +415,26 @@ reconstructs all 360 projections (`tasks.lotus_reference`: TV-regularized least 
 twice finer grid at the calibrated detector shift, about 20 s on a GPU). Both are dense-scan
 linear reconstructions that keep the scanner's beam hardening: references, not truths.
 `ct_support` scores a reconstruction inside the object support after a non-negative
-least-squares gain (PSNR, SSIM, RMSE). The expert models (walnut: Beer–Lambert with the
-open-beam level of every projection read off its outer bins, a flat-field gradient, a dark
-level, quadratic beam hardening, a detector shift and a detector blur; lotus: line integrals
-with an air offset, quadratic beam hardening and a detector shift; both with a weak TV prior)
-reach 24.9 ± 0.3 dB and 31.5 ± 0.8 dB, against 6.5 and 27.9 dB for the literal models (seeds
-0–2, about 1–2 minutes per inversion on one GPU). The rubric records a transmission law, an
-open-beam level, an offset, a centre-of-rotation parameter, beam hardening and a blur. The
-noise level the runner estimates from these sinograms is several times the scatter of the
-open-beam bins, so a χ near 1 is not the noise floor here.
+least-squares gain (PSNR, SSIM, RMSE). The hand-built reference models (walnut: Beer–Lambert
+with the open-beam level of every projection read off its outer bins, a flat-field gradient, a
+dark level, quadratic beam hardening, a detector shift and a detector blur; lotus: line
+integrals with an air offset, quadratic beam hardening and a detector shift; both with a weak
+TV prior) and the published methods score, with every 6th projection held out (seeds 0–2):
+
+| method | walnut PSNR / SSIM | walnut predictive χ | lotus PSNR / SSIM | lotus predictive χ |
+|---|---|---|---|---|
+| literal | 6.5 / 0.06 | 8.84 | 27.8 / 0.81 | 5.85 |
+| `fbp` | 22.0 / 0.73 | 7.93 | 30.0 / 0.87 | 7.36 |
+| `tikhonov` | 19.7 / 0.73 | 5.34 | 30.1 / 0.87 | 5.99 |
+| `tv_nominal` | 24.1 / 0.89 | 3.06 | 34.1 / 0.95 | 5.21 |
+| reference | 24.8 / 0.91 | 1.17 | 31.3 / 0.93 | 3.32 |
+
+The reference predicts projections it never saw far better than any nominal-geometry method,
+while on the dataset labels TV-regularized least squares comes within 0.7 dB of it (walnut)
+or beats it (lotus, whose reference reconstruction is itself TV-regularized). The rubric
+records a transmission law, an open-beam level, an offset, a centre-of-rotation parameter,
+beam hardening and a blur. The noise level the runner estimates from these sinograms is
+several times the scatter of the open-beam bins, so a χ near 1 is not the noise floor here.
 
 ## Safety
 

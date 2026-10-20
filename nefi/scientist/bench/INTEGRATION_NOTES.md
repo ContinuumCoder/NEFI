@@ -192,17 +192,28 @@ nothing is downloaded). Shared conventions:
   `scientist-bench --tasks real_...` runs them;
 * hidden part: `mechanism = "real instrument; not planted"`, `params = {}`, `gt` only when the
   dataset has a field-shaped reference (else `None`), dataset labels in `hidden.arrays`,
-  `rubric = {"real": True, "metrics": <key>, "structure": [...], "params": []}`, the expert model
-  as `oracle_source` and `hidden.extra["expert_source"]` (`TaskBundle.hidden_extra`), so the
-  `oracle` condition runs the expert;
+  `rubric = {"real": True, "metrics": <key>, "structure": [...], "params": []}`, the hand-built
+  reference model as `oracle_source` and `hidden.extra["reference_source"]` (formerly
+  `"expert_source"`, still written; `TaskBundle.hidden_extra`), so the `oracle` condition runs
+  the reference, which the reports label `reference`;
+* public part: `meta["real_data"] = True` (the task prompt then states the goal: beat the
+  published methods on the predictive hold-out and on the dataset labels, no mechanism named),
+  no declared noise model (`TaskData.noise_model = None`: the briefs say nothing about noise),
+  and a hold-out of **whole slices** — every 6th projection of a CT scan
+  (`REAL_CT_HOLDOUT = {"kind": "slices", "axis": 0, "every": 6}`: views 3, 9, …, 117, 20 of
+  120) and frames 2, 6 and 10 of the thermography movie (`every: 4`: 2 s, 8 s and 27 s,
+  3 of 12), so `chi_holdout` / `predictive_chi` measure the prediction of unseen projections or
+  frames; agent conditions get 12 experiments (`campaign.REAL_MAX_ROUNDS`);
 * the structural checks only record mechanisms (`mechanisms_present`); added check kinds
   `string` (a string literal other than a docstring), `keyword` (a call keyword) and
   `bc_lateral` (the in-plane kinds of a `bc=` argument);
 * `evaluate` scores a real task with `REAL_METRICS[rubric["metrics"]]`
   (`register_real_metric`), also for `rounds_detail` and the literal / oracle PSNR, and sets
-  `mechanism = "real"`; `campaign.results_tables` reports real rows in their own table
-  (`oracle` shown as `expert`) and keeps them out of the hidden-physics tables and the PSNR
-  figure.
+  `mechanism = "real"`; `campaign.results_tables` reports real rows in their own tables (every
+  condition with `oracle` shown as `reference`, then the `human_baselines` table) and keeps
+  them out of the hidden-physics tables and the PSNR figure;
+* the published human methods are fixed conditions (`bench/human.py`; see "Human baselines and
+  the predictive hold-out" below).
 
 ### real_pvc_thermography
 
@@ -242,7 +253,35 @@ iterations; the largest misfit, +6 %, is the 1-s frame. With 4 iterations the 12
 expert stalled with a flat field on one seed in two (χ_holdout 10.7); 6 iterations bound the
 per-solve error by ≈ 0.6 %. Because the 16-cell grid fits a bulk diffusivity ≈ 2.2 × the
 handbook value, the reference priors bracket α by 0.02–3 × the stated bulk (the 2 × of
-`pvc_overrides` would clip it).
+`pvc_overrides` would clip it). (These numbers describe the brief's first solver example, which
+is unchanged.)
+
+**Solver options and the reference's discretization.** The brief's second example hands the
+agent every option of the heat solver for recorded data, with call conventions and units and
+nothing about which the recording needs: graded depth cells (`depth_grading`, `depth_cells`,
+`depth_spacing`), one sub-step count per 1-s step (`substeps` tuple), the depth-line solver
+(`solver="line"`), a flash of finite length timed relative to the first frame (`FlashPulse`,
+call argument `time_offset=`), Robin coefficients of both faces as call arguments (`robin_h=`,
+`front_h=`, tensors allowed), an in-plane `amplitude=` map and the front-face read-out
+(`readout="surface"`). Against the exact cooling of an adiabatic plate at the task's scales
+(0.171 mm²/s, an instantaneous flash 0.169 s before the first frame;
+`docs/instances/thermal_tomography.md`, "Solver options for recorded data"), the first example's
+solver misses frame 0 by 22 % (a 0.21 mm layer read as the average of a 0.31 mm cell) and the 12
+frames by 6.7 % rms; 16 graded cells (0.1 mm at the face) with steps of 3 % of the layer's age
+(181 implicit steps, `tasks._pvc_schedule`) and the read-out leave 0.69 % rms: frame 0 exact and
+a near-uniform +0.7 % on the later frames, the first-order time error of implicit Euler (refining
+only the first second does not remove it; 507 steps leave 0.4 %). Fitted to the defect-free
+cooling curve as a 1-D column (energy, diffusivity, flash delay and both face coefficients free,
+the 12 task frames): rms misfit 0.63 % (0.175 mm²/s, delay 0.163 s, back / front coefficients
+5.4e-3 / 5.6e-4 mm/s) against 0.65 % for 128 uniform cells and ≈ 1000 steps (0.171 mm²/s,
+0.169 s, 5.3e-3 / 7.6e-4 mm/s: the converged answer); the first example's solver needs
+0.43 mm²/s and 0.12 mm/s for 1.53 %. Over 36 s the diffusivity and the back-face coefficient are
+nearly degenerate (a second branch at 0.26–0.29 mm²/s and 0.09 mm/s fits the window to 0.45 %);
+the late plateau of the recording (150 → 136 counts from 60 to 180 s) puts the total face
+coefficient at ≈ 0.004 mm/s, hence the reference's bracket of 0.0005–0.05 mm/s. 20 or 24
+graded cells gain < 0.1 % for 14 / 19 % more time per step, so the reference uses 16 (batched
+LU inverses of the depth blocks leave CUDA's fast small-matrix path above 16 × 16, ≈ 40 ×
+slower; the line solver builds larger blocks' inverses with the Thomas recursion instead).
 
 **Cost.** The default budget of a 32 × 32 × 16 field is 2120 steps; one step costs about the
 same as a `thermal_psf` step (1060 steps), so an experiment takes ≈ 2 × `thermal_psf`: back to
@@ -250,20 +289,54 @@ back on one shared GPU, 213 s (205 s inversion, 97 ms per step) between two `the
 oracle runs of 106 s and 129 s (93 and 114 ms per step).
 On a fully loaded GPU the expert took 291–302 s. The window was shortened from 48 to 36 s and the
 inner iterations from 8 to 6 for this (with 48 s and 8 iterations: 418–433 s on the loaded
-GPU).
+GPU). The graded reference launches about half the kernels per forward + adjoint (8 938 against
+16 526: 181 implicit steps × 2 depth-line iterations against 144 × 6 Chebyshev iterations) and
+costs 14 % more per optimization step (the time-dependent flash, read-out and back-face
+coefficient): 696 against 612 ms per step, measured back to back alone on a GPU that other
+projects' training jobs kept at 100 % (2120 steps: ≈ 25 against 22 min there; at the 97 ms per
+step of the 213-s measurement above, ≈ 240 s).
 
-**Reference models** (default size, seeds 0–2, `run_campaign(["real_pvc_thermography"],
-["literal", "oracle"], seeds=3)`; deterministic per seed):
+**Reference models** (default size, seeds 0–2, deterministic per seed; the whole-frame
+hold-out, frames 2, 6 and 10). The reference (the `oracle` condition,
+`hidden.extra["reference_source"]`) runs on the brief's second solver: graded depth cells
+(0.1 mm at the face), sub-steps growing with the layer's age (181), two depth-line iterations,
+the front-face read-out, a `FlashPulse` with a fitted delay (`time_offset=`), the quadratic lamp
+profile entering the initial temperature (`amplitude=`), a fitted back-face coefficient
+(`robin_h=`, bracket 0.0005–0.05 mm/s) and the quadratic offset surface — twelve parameters
+(the two cross terms of the previous reference are dropped). The previous reference (the same
+surfaces, a fixed 0.21 mm layer and back-face coefficient, the first example's solver) stays in
+the task as `hidden.extra["uniform_reference_source"]`.
 
-| model | IoU 2-D | Dice 2-D | holes found | precision / recall | χ_holdout |
-|---|---|---|---|---|---|
-| literal | 0 | 0 | 0 / 10 | — / 0 | 2705–2708 |
-| expert | 0.352 / 0.374 / 0.404 | 0.521 / 0.544 / 0.576 | 9 / 8 / 8 | 0.36–0.45 / 0.81–0.93 | 3.69 / 3.35 / 3.49 |
+| model | IoU 2-D | Dice 2-D | holes found | precision / recall | χ_fit | χ_holdout |
+|---|---|---|---|---|---|---|
+| previous reference | 0.372 / 0.429 / 0.340 | 0.542 / 0.601 / 0.508 | 9 / 8 / 8 | 0.36–0.47 / 0.84–0.88 | 3.29 / 3.22 / 4.01 | 3.20 / 3.21 / 3.99 |
+| reference | 0.277 / 0.276 / 0.269 | 0.433 / 0.433 / 0.424 | 8 / 7 / 8 | 0.35–0.36 / 0.53–0.55 | 2.92 / 2.92 / 2.94 | 1.37 / 1.33 / 1.45 |
 
-The literal model (no conversion to counts) cannot leave a flat field. The expert's estimates
-agree with the recording: flash tilts −4.7 % / +7.8 % across the window, offset 7782 counts with a
-+27…+37-count bowl, gain 3581 counts per unit of the flash's initial profile. Ablations on seed 0
-(same discretization): NeFTY App. H as published (uniform flash, scalar offset) IoU 0.16, 3 / 10
+The literal model (no conversion to counts) cannot leave a flat field (IoU 0, χ_holdout ≈ 2700
+with the earlier random hold-out). The reference predicts the held-out frames 2.5 × better and
+recovers the stated bulk diffusivity (0.176 unitless against 0.173 stated; the previous reference
+fits 0.33, with 0.46 in its front cells); its fitted delay, 0.164–0.168 s, matches the
+recording's `(t + 0.17 s)^-1/2` cooling, and its back-face coefficient settles at
+0.0007–0.0009 mm/s (the field takes over part of the late cooling). Its App. H.3 footprint is
+weaker (IoU 0.27 against 0.34–0.43). Most of the difference is the 15-mm hole, which is very
+shallow: its centre stays warm from 1 s on like a ≈ 0.3 mm ligament (1228 → 1028 counts above the
+last frame by 4 s, against 821 → 342 on sound plate), at the resolution of the unknown's 0.31-mm
+depth cells. The reference reconstructs it as a low-diffusivity ring around a conductive core,
+whose depth-averaged deficit the 2σ̂ rule misses (recall 0.53–0.55 against 0.84–0.88), while the
+previous reference absorbs its larger model error in a uniform low block there. Ablations on
+seed 0 (same hold-out): the previous solver with the reference's flash, delay, back-face
+coefficient and amplitude map: χ_holdout 3.47, IoU 0.378 (these options are neutral on the old
+solver; the accurate solver moves both numbers); the graded solver with the previous parameters
+(delay 0.17 s and back-face coefficient fixed): 1.59, IoU 0.269; the reference with the front-cell
+read-out: 1.43, IoU 0.305 (6 holes); total variation × 3 / × 10: 1.73 / 2.17, IoU 0.314 /
+0.315. Going back to the previous reference is one line of `pvc_task_from_frames`
+(`oracle_source=uniform_reference`).
+
+The previous reference's estimates agree with the recording: flash tilts −4.7 % / +7.8 % across
+the window, offset 7782 counts with a +27…+37-count bowl, gain 3581 counts per unit of the
+flash's initial profile. Its ablations (seed 0, with the earlier random 10 % hold-out, which gave
+it χ_holdout 3.35–3.69 and IoU 0.35–0.40 over seeds 0–2): NeFTY App. H as published (uniform
+flash, scalar offset) IoU 0.16, 3 / 10
 holes, χ_holdout 12.6; the expert with its surfaces started at zero instead of at the cold image
 and the first frame: with 4 inner iterations one stall (IoU 0.22, χ_holdout 10.7) and IoU 0.21
 on seeds 0 / 1, with 8 iterations IoU 0.37 (seed 0); the loss coefficient of the 1-D fit
@@ -276,13 +349,23 @@ keyword alone.
 
 **Open points.**
 
-* χ stays well above the noise floor for every model (best 3.3–3.7, residual structure ≈ 0.8):
-  the early transient on 0.31-mm cells (≈ 2 % at 1–2 s), the camera pattern beyond a quadratic
-  surface (≈ 11 counts) and the flash timing. `fit_ok` is never reached; agents compare χ,
-  structure and the figures.
-* `HeatOperator(robin_h=...)` is a float: a model cannot estimate the loss coefficient by
-  gradient (only bracket it over experiments, or replace it by a separable cooling rate). A
-  trainable coefficient would make the loss a fittable mechanism.
+* χ stays above the noise floor for every model (reference χ_holdout 1.33–1.45, residual
+  structure ≈ 0.88; previously 3.2–4.0 on the first example's solver, whose early transient on
+  0.31-mm cells was off by ≈ 2–4 % at 1–2 s): frame 0 (χ 4.7–8: the lamp and camera patterns
+  beyond quadratic surfaces, and the remaining +0.7 % first-order time error of every later
+  frame, which a fitted delay trades against frame 0's 2600-count signal), the shallow 15-mm
+  hole (±50–100 counts) and the camera pattern beyond a quadratic surface (≈ 11 counts).
+  `fit_ok` is never reached; agents compare χ, structure and the figures.
+* Better fits do not raise the App. H.3 footprint: the reference halves χ_holdout and loses
+  0.1 IoU, and the agents' models of the pilot showed the same pattern (better χ, fewer holes).
+  The score therefore reads the predictive χ and the labels side by side.
+* A second-order time integrator (Crank–Nicolson or BDF2 with a matching adjoint) would remove
+  the near-uniform +0.7 % offset of the frames after frame 0 at 181 steps (507 implicit steps
+  still leave 0.4 %).
+* The Robin coefficients are call arguments now (`robin_h=`, `front_h=`, tensors), so a loss can
+  be fitted; over the 36-s window it is nearly degenerate with the deep diffusivity (the 1-D
+  fits have a second branch at 0.26–0.29 mm²/s and 0.09 mm/s), so a model needs a physical
+  bracket for it.
 * The evidence figures show a 3-D reconstruction as its middle slice along the first axis (an
   x-depth cross-section); an in-plane view (depth average or depth slices) would help on
   volumetric unknowns.
@@ -394,3 +477,116 @@ Open points:
   an offset.
 * The lotus reference costs about 20 s on a GPU at each task generation (cached per process)
   and several minutes on a CPU.
+
+## Human baselines and the predictive hold-out (round 2)
+
+Round 1 compared the agents with one hand-built model per instrument, tuned over about thirty
+variants against the recording (formerly `expert`, now the condition label `reference`; the
+campaign still runs it as `oracle`, from `oracle_source`). Round 2 adds the methods
+practitioners publish for such data as fixed conditions (`bench/human.py`), run as published on
+the fitted entries only (the hold-out never enters) and never tuned against the labels, and
+makes the hold-out predictive: whole projections (CT, every 6th: 20 of 120) or frames
+(thermography: 2, 8 and 27 s, 3 of 12) never enter any fit, and `predictive_chi` scores the
+prediction of those slices with the same data-derived σ for every condition (the runner's
+estimate; no real task declares a noise model).
+
+| condition | method | published in |
+|---|---|---|
+| `literal` | the brief taken literally (model file inverted by nefi) | — |
+| `fbp` | fan-beam FBP, ramp filter, nominal geometry, of the log-transformed data (walnut: `log(I0 / reading)` with `I0` the largest fitted reading, as the dataset's own `m`; lotus: the exported projections), trapezoidal angular weights for the 100 fitted views | Kak & Slaney 1988, §3.4.2; the datasets' FBP scripts |
+| `tikhonov` | `(AᵀA + 10 I) μ = Aᵀm` by conjugate gradients from zero, MATLAB `pcg` defaults (20 iterations, tolerance 1e-6), nominal projector | Tikhonov 1963; FIPS `example.m` (walnut), `Lotus_Tikhonov.m` |
+| `tv_nominal` | `min_{μ≥0} ½‖Aμ − m‖² + λ TV(μ)`, nominal projector, no calibration, Chambolle–Pock; λ by hold-out cross-validation inside the fitted projections (every 5th validates; half-decade grid, 200 warm-started iterations per value, 1000 for the final solve) | Rudin, Osher & Fatemi 1992; Sidky & Pan 2008; Chambolle & Pock 2011 |
+| `nefty_app_h` | NeFTY App. H as published (`hidden.extra["app_h_source"]`: offset + gain × the front face for a uniform flash, Robin back face, zero-flux in-plane boundaries), inverted by nefi | NeFTY (arXiv:2603.11045) App. A.5, H |
+| `ppt` | pulsed phase thermography: DFT phase of the 9 fitted frames on a 1-s grid (linear interpolation), contrast against the median pixel at 0.01–0.5 Hz, depth 1.82·sqrt(α / (π f)), mask at 2 robust σ | Maldague, Galmiche & Ziadi 2002; Ibarra-Castanedo & Maldague 2004 |
+| `tsr` | thermographic signal reconstruction: 5th-order log-log polynomial per pixel over the fitted frames from 1 s on, rise above an ambient level fitted with the semi-infinite law up to 15 s, depth 1.8·sqrt(α t_peak), mask at 2 robust σ | Shepard et al. 2002; Shepard & Beemer 2015 |
+| `reference` | the hand-built reference model of the task | this benchmark, round 1 |
+
+**Results** (default size, seeds 0–2, mean ± 95 % CI where the seeds differ; the classical
+methods are deterministic; `run_campaign(REAL_TASK_NAMES, [literal, fbp, tikhonov, tv_nominal,
+nefty_app_h, ppt, tsr, oracle], seeds=3)` from a frozen copy of the tree on GPU 0, shared with
+other jobs):
+
+| task | condition | PSNR (dB) | SSIM | IoU 2-D | Dice 2-D | holes | predictive χ | time (s) |
+|---|---|---|---|---|---|---|---|---|
+| walnut | literal | 6.51 ± 0.00 | 0.062 | | | | 8.84 ± 0.29 | 329 |
+| walnut | `fbp` | 21.98 | 0.730 | | | | 7.93 | 0.5 |
+| walnut | `tikhonov` | 19.74 | 0.726 | | | | 5.34 | 2.6 |
+| walnut | `tv_nominal` | 24.11 | 0.894 | | | | 3.06 | 151 |
+| walnut | reference | 24.84 ± 0.22 | 0.908 | | | | 1.17 ± 0.00 | 440 |
+| lotus | literal | 27.81 ± 0.40 | 0.813 | | | | 5.85 ± 0.09 | 211 |
+| lotus | `fbp` | 29.99 | 0.866 | | | | 7.36 | 0.5 |
+| lotus | `tikhonov` | 30.12 | 0.873 | | | | 5.99 | 2.0 |
+| lotus | `tv_nominal` | 34.11 | 0.954 | | | | 5.21 | 142 |
+| lotus | reference | 31.27 ± 0.65 | 0.931 | | | | 3.32 ± 0.05 | 296 |
+| PVC | literal | | | 0 | 0 | 0 / 10 | 2644 | 1124 |
+| PVC | `nefty_app_h` | | | 0.159 ± 0.041 | 0.274 ± 0.061 | 3.3 ± 1.4 / 10 | 3.01 ± 0.05 | 1325 |
+| PVC | `ppt` | | | 0.511 | 0.676 | 10 / 10 | — | 0.003 |
+| PVC | `tsr` | | | 0.112 | 0.201 | 9 / 10 | — | 0.002 |
+| PVC | reference (uniform grid) | | | 0.381 ± 0.11 | 0.550 ± 0.12 | 8.3 ± 1.4 / 10 | 3.47 ± 1.1 | 1339 |
+
+The PVC reference of this campaign is the round-1 model on the uniform 16-cell grid (now
+`hidden.extra["uniform_reference_source"]`). The graded-solver reference that replaces it as
+`oracle_source` (see the PVC section) was measured with the same whole-frame hold-out by the
+solver work: predictive χ 1.37 / 1.33 / 1.45, IoU 0.277 / 0.276 / 0.269, Dice 0.433 / 0.433 /
+0.424, 8 / 7 / 8 holes on seeds 0–2 — it predicts the held-out frames 2.5 times better and
+outlines fewer pixels of the holes.
+
+Findings:
+
+* The predictive hold-out separates the instrument models from the reconstructions with the
+  nominal physics. The walnut reference predicts the 20 unseen projections at χ 1.17 (round 1,
+  random entries: 1.18), while every published method stays at 3.1–7.9; on the lotus the
+  reference reaches 3.32 against 5.2–7.4. The dataset labels barely tell them apart: on the
+  walnut TV-regularized least squares comes within 0.7 dB of the reference (24.1 against 24.8
+  dB, SSIM 0.894 / 0.908), and on the lotus it beats it by 2.8 dB (34.1 against 31.3) — the lotus
+  label is itself a TV-regularized reconstruction (at the calibrated shift, from 360
+  projections), so it rewards TV-type images whatever their physics.
+* FBP and Tikhonov predict the data poorly (χ 5.3–7.9): neither is data-consistent (FBP's
+  reprojection does not reproduce its input; 20 CG iterations at α = 10 stop early). Tikhonov
+  as scripted (α = 10, 20 iterations) is the weakest walnut reconstruction (19.7 dB).
+* On the thermography plate, PPT on the 9 fitted frames finds all ten holes (IoU 0.51, Dice
+  0.68, recall 0.99), more than any fitted diffusivity volume (uniform-grid reference IoU 0.38,
+  8–9 holes; graded reference 0.27; App. H 0.16, 3 holes); TSR is weak on 8 unevenly spaced
+  frames (IoU 0.11). A method that reads only the phase of the decay locates the holes best;
+  the agents have a strong label baseline to beat, and the predictive χ is the axis on which a
+  model of the instrument can win.
+* The frame hold-out (2, 8 and 27 s) leaves the flash frames in the fit. App. H as published
+  misfits the flash frame badly (χ 44.9 on frame 0 against 4.7 for the uniform-grid reference
+  and 8.1 for the graded reference, seed 0) yet predicts the held-out frames slightly better
+  than the uniform-grid reference (3.01 against 3.47): its error sits where nothing is held out.
+  `chi_by_slice` shows it; the predictive χ alone does not.
+* The TV weight chosen by cross-validation is interior to the grid on both scans (walnut λ =
+  0.039, lotus 0.125, ten times the data-derived scale); FBP and Tikhonov have no free choice.
+
+Cost: one shard per GPU process, 2–3 shards in parallel on a GPU shared with 15–19 other
+processes at 100 % load. Per step the inversions ran 4–5 times slower than in round 1 (walnut
+133–215 ms, PVC 509–630 ms per step against 35–65 and 97 ms), so the model-file experiments
+took 3.5–7 min (CT) and 19–22 min (PVC) here; on a lightly loaded GPU the same budgets take 1–2
+min (CT) and 3.5 min (PVC) as measured in round 1. TV-nominal costs 2.5 min under this load (2200
+cross-validation and 1000 final iterations), FBP and Tikhonov seconds, PPT and TSR milliseconds.
+Peak GPU memory per experiment is 0.1–0.7 GB; three shards building the lotus reference at once
+ran out of memory next to the other jobs (the runs were redone sequentially).
+
+Open points:
+
+* `predictive_chi` uses one global σ on the real tasks (the runner's stencil estimate, 2.8–3.6
+  times the scatter of the open-beam bins on the CT scans), so it is a normalized RMSE of the
+  held-out slices, dominated by the bright entries when the noise grows with the signal, not a
+  noise-floor test. A scoring noise model per task (e.g. Poisson–Gaussian from repeated
+  open-beam readings) would make it a likelihood χ.
+* A signal-dependent `NOISE` makes the χ the agent sees (and its acceptance) depend on its own
+  declared numbers; the benchmark ranks by `predictive_chi`, which does not.
+* The masked residual of a whole-slice hold-out has empty rows, so the residual spectrum of a
+  structured residual leaks about 1/6 of its low-frequency energy to the comb of the hold-out
+  period; `structure_score` is slightly optimistic, equally for every model of a task.
+* PPT and TSR see only the 9 fitted frames of the task (the recording has 1810 at 10 Hz); on
+  the full sequence they would be stronger. TSR drops the flash frame and fits the ambient level
+  with the semi-infinite law because the task data hold no pre-flash frame.
+* `tikhonov` uses α = 10 in the projector's units (mm). The walnut's dataset matrix has the same
+  units, so this is its script; the lotus matrix differs (transposed image, padded detector), so
+  α = 10 there is a transfer, not the script's exact strength.
+* The thermography rows used the PVC model templates and heat solver of the frozen tree (the
+  uniform-grid reference); the PVC brief and reference have since moved to the graded solver
+  (numbers above), while `app_h_source` and the literal model are unchanged.
+* A frame hold-out that keeps the flash frames in the fit does not test the flash model; a
+  second hold-out of the earliest frames (or a per-slice score) would.

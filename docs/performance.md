@@ -98,7 +98,7 @@ scatter-add on CUDA, so that case falls back to the deterministic `torch.roll` r
 layout also cuts the memory of the unrolled `grad_mode="autograd"` reference about 4.5×: the six
 neighbour views share one padded buffer instead of six rolled copies.
 
-### Inner solver: `solver="jacobi" | "chebyshev" | "cg"`, `inner_iters`
+### Inner solver: `solver="jacobi" | "chebyshev" | "cg" | "line"`, `inner_iters`
 
 The inner solver is chosen with `HeatOperator(solver=..., inner_iters=...)`, or with the
 `solver` and `jacobi_iters` instance fields.
@@ -122,6 +122,15 @@ The inner solver is chosen with `HeatOperator(solver=..., inner_iters=...)`, or 
 * `"cg"`: Jacobi-preconditioned CG with a relative tolerance. It has one host sync per iteration
   unless `cg_tol=0`, and about 17 kernels per iteration. Use it for verification and tight
   tolerances, not for speed.
+* `"line"` (opt-in): an exact solve along every depth column (the depth blocks' inverses, one
+  batched inverse per step size, then one batched matrix product per iteration) plus lateral
+  block-Jacobi iterations. Its contraction depends only on the lateral coupling
+  `q = Δt Σ a_lateral`, not on the depth stiffness, so plates with cells much thinner than wide
+  (graded depth cells on recorded thermography) need 2 iterations where Jacobi and Chebyshev need
+  tens. On the real PVC task (32 × 32 × 16, 181 implicit steps of a graded schedule) a forward +
+  adjoint launches 8 938 kernels (49 per step) against 16 526 for the uniform 144-step,
+  6-Chebyshev setting. Blocks above 16 cells are inverted by the Thomas recursion on CUDA (batched
+  LU inverses leave the fast small-matrix path there, ≈ 40× slower).
 
 ### `compile_solver` / `compile_mode`
 

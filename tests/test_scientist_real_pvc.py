@@ -116,7 +116,7 @@ def test_raw_counts_window_frames_and_mask(tiny_bundle):
     ref = frames[b.meta["frame_indices"]].reshape(len(times), n, 4, n, 4).mean(axis=(2, 4))
     assert np.allclose(b.y.numpy(), ref, atol=1e-2)
     assert float(b.y.min()) > 7700.0
-    assert b.noise_std is None and b.holdout == {"kind": "random", "fraction": 0.1}
+    assert b.noise_std is None and b.holdout == {"kind": "slices", "axis": 0, "every": 4}
     dm = b.arrays["defect_mask"].numpy()
     assert dm.shape == (n, n) and dm[2:4, 2:4].all() and dm.sum() == 4
     assert set(np.unique(b.arrays["defect_labels"].numpy())) == {0.0, 1.0}
@@ -133,9 +133,15 @@ def test_brief_states_the_experiment_and_hides_the_instrument_physics(tiny_bundl
     brief = tiny_bundle.brief.lower()
     for stated in ("raw camera counts", "5 mm thick", "frames per second", "mm per camera pixel"):
         assert stated in brief, stated
+    # the solver's options are listed with their call conventions ...
+    for option in ("depth_grading=", "robin_h=", "front_h=", "time_offset=", "duration=",
+                   "amplitude=", 'readout="surface"', "flashpulse(", "substeps"):  # fmt: skip
+        assert option in brief, option
+    # ... by their keywords only: nothing says the instrument needs them
+    prose = brief.replace("time_offset", "").replace("duration=", "")
     for hidden in ("gain", "offset", "ambient", "emissiv", "convect", "heat loss", "blur",
                    "point-spread", "psf", "non-uniform", "duration", "dark"):  # fmt: skip
-        assert hidden not in brief, hidden
+        assert hidden not in prose, hidden
     assert "real_pvc" not in brief and "thermography_plate" not in brief
 
 
@@ -143,33 +149,40 @@ def test_brief_code_runs_as_written(tiny_bundle):
     import nefi
 
     b = tiny_bundle
-    (ex,) = b.meta["code_examples"]
+    examples = b.meta["code_examples"]
+    assert len(examples) == 2  # the solver as stated, then its options
     ns = {"nefi": nefi, "torch": torch}
-    for var, shape in ex["given"].items():
-        ns[var] = torch.rand(*shape, dtype=torch.float64 if var == "T0" else torch.float32)
-    *setup, call = ex["code"]
-    for stmt in ex["code"]:
-        assert stmt in b.brief, stmt
-    for stmt in setup:
-        exec(stmt, ns)
-    out = eval(call, ns)
-    assert tuple(out.shape) == tuple(ex["returns"]) == tuple(b.y.shape)
-    assert f"shape {tuple(ex['returns'])}" in b.brief
+    for ex in examples:  # in order: the second example uses SCALES from the first
+        for var, shape in ex["given"].items():  # () is a 0-d tensor
+            dtype = torch.float64 if var == "T0" else torch.float32
+            ns[var] = torch.rand(tuple(shape), dtype=dtype)
+        *setup, call = ex["code"]
+        for stmt in ex["code"]:
+            assert stmt in b.brief, stmt
+        for stmt in setup:
+            exec(stmt, ns)
+        out = eval(call, ns)
+        assert tuple(out.shape) == tuple(ex["returns"]) == tuple(b.y.shape)
+        assert bool(torch.isfinite(out).all())
+        assert f"shape {tuple(ex['returns'])}" in b.brief
 
 
 def test_reference_models_validate_and_predict_the_data_shape(tiny_bundle):
     b = tiny_bundle
     app_h = b.hidden_extra["app_h_source"]
     a = torch.full(b.shape, b.known["unitless"]["alpha_pvc"])
+    uniform = b.hidden_extra["uniform_reference_source"]
     lit, exp = validate(b.literal_source), validate(b.oracle_source)
     assert not lit.params and set(validate(app_h).params) == {"gain", "offset"}
-    assert {"gain", "offset", "flash_tilt_x", "offset_xy"} <= set(exp.params)
+    assert {"gain", "offset", "flash_tilt_x", "flash_delay_s", "h_back_mm_s"} <= set(exp.params)
+    assert {"gain", "offset", "flash_tilt_x", "offset_xy"} <= set(validate(uniform).params)
     assert len(exp.params) <= 12
-    for src in (b.literal_source, app_h, b.oracle_source):
+    assert b.hidden_extra["reference_source"] == b.oracle_source
+    for src in (b.literal_source, app_h, b.oracle_source, uniform):
         pred = _predict(src, a)
         assert tuple(pred.shape) == tuple(b.y.shape) and torch.isfinite(pred).all()
-    # the expert starts at the recording's levels (pre-flash counts plus the first frame's rise)
-    for src in (app_h, b.oracle_source):
+    # the references start at the recording's levels (pre-flash counts plus the first frame's rise)
+    for src in (app_h, b.oracle_source, uniform):
         pred = _predict(src, a)
         assert abs(float(pred[0].mean()) - float(b.y[0].mean())) < 5.0
     assert float(_predict(b.literal_source, a).max()) <= 1.0 + 1e-5  # no conversion to counts
@@ -184,7 +197,7 @@ def test_rubric_records_mechanisms_without_a_verdict(tiny_bundle):
     }
     assert present[b.literal_source] == []
     assert present[app_h] == ["offset", "gain", "back_face_loss", "lateral_zero_flux"]
-    assert present[b.oracle_source] == present[app_h] + ["flash_nonuniform"]
+    assert present[b.oracle_source] == present[app_h] + ["flash_nonuniform", "flash_timing"]
     agent = app_h.replace(
         '"offset": {', '"flash_delay": {"init": 0.0, "min": 0.0, "max": 0.3},\n    "offset": {'
     ).replace('("neumann", "neumann", "robin")', '"robin"')
@@ -241,7 +254,7 @@ def test_fixed_runs_are_scored_as_real(tiny_bundle, tmp_path):
     assert rows[0]["mechanisms_present"] == []
     assert "back_face_loss" in rows[1]["mechanisms_present"]
     text = C.results_tables(rows)
-    assert "### Real instrument data" in text and "| expert |" in text
+    assert "### Real instrument data" in text and "| reference |" in text
     assert "### Mechanism" not in text  # real rows stay out of the hidden-physics tables
     csv_text = C.rows_to_csv(rows)
     assert "offset;gain;back_face_loss;lateral_zero_flux" in csv_text

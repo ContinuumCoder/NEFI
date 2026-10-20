@@ -12,11 +12,12 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import textwrap
 from typing import Any
 
 from .evidence import ACCEPT_CHI, ACCEPT_STRUCTURE, IMPROVEMENT_STOP
 from .llm import FINISH_MARKER
-from .model_spec import ALLOWED_IMPORTS, EXAMPLE_SOURCE, MAX_PARAMS
+from .model_spec import ALLOWED_IMPORTS, EXAMPLE_SOURCE, MAX_PARAMS, noise_label
 
 TOOL_NAMES = ("inspect_data", "propose_model", "run_experiment", "compare_models", "finish")
 
@@ -76,10 +77,11 @@ You work through five tools:
 2. `propose_model(source)` — submit a complete model file (below). It is checked without being
    executed and receives an id (`v1`, `v2`, …); fix any reported problem and resubmit.
 3. `run_experiment(model_id)` — nefi inverts the measurement with that model while a fixed
-   subset of the observed entries is held out of the fit, and returns the evidence packet (and
-   figures when they are enabled). Each call uses one experiment of a fixed budget — also when
-   the model fails or the inversion exceeds the wall-clock limit of an experiment (stated in the
-   task); results are deterministic, so never re-run a model.
+   subset of the observed entries is held out of the fit (random entries, or whole slices of
+   the data such as projections or frames; the task states which), and returns the evidence
+   packet (and figures when they are enabled). Each call uses one experiment of a fixed budget
+   — also when the model fails or the inversion exceeds the wall-clock limit of an experiment
+   (stated in the task); results are deterministic, so never re-run a model.
 4. `compare_models()` — all experiments in a table, best first.
 5. `finish(model_id, summary, discovered_physics)` — end the investigation with your chosen
    model. `summary`: what you tested and what the evidence showed, in a few sentences.
@@ -153,7 +155,18 @@ has σ, so it stops at the noise floor too). `"poisson"`: Poisson likelihood for
 stopping at the Poisson noise floor (a mean deviance of 1 per fitted entry); predictions must
 stay positive (non-negative prior, positive offset). `"robust"`: Huber loss for outliers,
 without a noise-floor stop. A number: a known σ. The noise-floor stops are checked only once
-the annealing of the field has finished.
+the annealing of the field has finished. When the task states a noise model, `"auto"` uses it.
+
+Signal-dependent noise is a dict of fixed numbers: `{{"kind": "affine", "a": a, "b": b}}` means
+σ = a + b·|prediction| per entry, and `{{"kind": "poisson_gaussian", "gain": g, "read": r}}`
+means σ² = g·max(prediction, 0) + r² (shot noise of g data units per detected quantum plus a
+read noise r). The data term is then the weighted least squares mean((y − prediction)² / σ²)
+with σ per entry taken from the data during the fit; every χ of the evidence uses σ of the
+final prediction, and the fit stops at a mean (residual / σ)² of 1 per fitted entry. A single
+global σ overestimates χ when the noise grows with the signal (and gives the quiet entries too
+little weight): read a and b (or g and r) off the noise levels of `inspect_data`
+(`noise.by_level`) rather than tuning them, and compare the evidence's `sigma` with
+`sigma_data`, the data's own noise estimate that every model shares.
 
 `REPRESENTATION` — `"neural"` (coordinate MLP with annealed Fourier features; the default and
 the strongest prior), `"hash"` (multiresolution hash grid; sharp or fine detail), `"grid"` (one
@@ -168,11 +181,18 @@ run.
 
 - `chi_fit`, `chi_holdout`: RMSE / σ on the fitted and on the held-out entries (held-out
   entries are never fitted). σ is known or estimated from the data (estimates are typically
-  within ±20 %); with `NOISE = "poisson"` every entry has its own σ = sqrt(prediction). χ ≈ 1:
-  the data are explained down to the noise; χ ≫ 1: physics is missing or wrong; χ < 0.8: noise
-  is being fitted. A `chi_holdout` well above `chi_fit` means the field memorizes noise or
-  stands in for missing physics: a correct forward model predicts held-out entries as well as
-  fitted ones.
+  within ±20 %); with `NOISE = "poisson"` every entry has its own σ = sqrt(prediction), with a
+  signal-dependent `NOISE` dict the σ of the prediction under it. χ ≈ 1: the data are
+  explained down to the noise; χ ≫ 1: physics is missing or wrong; χ < 0.8: noise is being
+  fitted. A `chi_holdout` well above `chi_fit` means the field memorizes noise or stands in for
+  missing physics: a correct forward model predicts held-out entries as well as fitted ones.
+  When whole slices are held out, `chi_holdout` measures how well the model predicts slices
+  it never saw, and `chi_by_slice` gives χ per slice along that axis (every held-out slice;
+  the fitted ones, or their range and the worst three): unseen slices predicted as well as the
+  fitted ones are the strongest evidence for the physics, and a few bad slices point to an
+  effect that differs between slices.
+- `sigma`, `sigma_source`, `sigma_data`: the σ of the χ values and where it comes from, and the
+  noise level of the data themselves (the same for every model).
 - `residual` (data − prediction in units of σ, fitted entries): `mean` (bias), `std`, `skew`,
   `kurtosis`, `frac_beyond_3sigma` (0.003 for Gaussian noise), `lag1_autocorr` per axis (≈ 0
   when white), `low_freq_fraction` against its white-noise value `low_freq_white`,
@@ -222,7 +242,8 @@ run.
   - a constant bias (`mean` ≠ 0, the same offset in every quintile): an offset or background;
   - residual magnitude growing with the signal (`variance_trend` > 0, rms rising across
     `by_prediction`, noise rising with the level in `inspect_data`): Poisson or other
-    signal-dependent noise; try `NOISE = "poisson"`.
+    signal-dependent noise; try `NOISE = "poisson"` for counts, else an `affine` or
+    `poisson_gaussian` `NOISE` dict read off `noise.by_level`.
 - Start blur widths and other smoothing parameters in the upper part of their bracket: the field
   can imitate a blur that is too narrow but not one that is too wide, so a fit that starts wide
   comes down to the true width, while one that starts narrow can stall.
@@ -283,6 +304,33 @@ def budget_description(budget: str | int, shape: Any) -> str:
 #: wall-clock limit of one experiment when none is given (s)
 DEFAULT_EXPERIMENT_TIMEOUT = 900.0
 
+_REAL_DATA = (
+    "This is a recording of a real instrument. Nothing was planted, and no model is known to "
+    "explain these data down to the noise: the brief describes the experiment, not the physics "
+    "of the instrument. Your model is scored after the investigation against the methods "
+    "practitioners publish for such data, on two things: how well it predicts the held-out "
+    "{slices} (the reference-free test of the physics) and how well its reconstruction agrees "
+    "with the labels that come with the dataset (never shown here). The goal is to beat those "
+    "published methods on both. On recorded data χ near 1 may be out of reach; {compare}. Use "
+    "the {rounds} experiments: recorded data rarely give up their physics in one or two "
+    "revisions."
+)
+_REAL_COMPARE = {
+    "full": (
+        "compare models by `chi_holdout` and its per-slice values, the residual structure and "
+        "the figures, and keep a mechanism only when it improves the held-out prediction"
+    ),
+    "misfit_only": (
+        "compare models by `chi_fit`, the parameter estimates and the figures, and keep a "
+        "mechanism only when the evidence calls for it"
+    ),
+}
+
+
+def _holdout_unit(summary: dict[str, Any]) -> str:
+    """What the hold-out holds out, in words (``"slices"`` or ``"entries"``)."""
+    return "slices" if summary.get("holdout_kind") == "slices" else "entries"
+
 
 def task_prompt(
     summary: dict[str, Any],
@@ -310,6 +358,11 @@ def task_prompt(
         if data.get("noise_std") is not None
         else "unknown (estimated from the data)"
     )
+    if data.get("noise_model") is not None:
+        noise += (
+            f"; noise model as stated for this instrument: {noise_label(data['noise_model'])} "
+            '(used by NOISE = "auto")'
+        )
     observed = (
         "all entries observed"
         if data["observed_fraction"] >= 1.0
@@ -348,8 +401,13 @@ def task_prompt(
         f"- Evidence: you see {shown}.",
         f"- Figures: {figures}.",
         "",
-        "Start with inspect_data.",
     ]
+    if summary.get("real_data"):
+        compare = _REAL_COMPARE["full" if evidence == "full" else "misfit_only"]
+        text = _REAL_DATA.format(slices=_holdout_unit(summary), compare=compare, rounds=max_rounds)
+        wrapped = textwrap.fill(text, width=96, break_long_words=False, break_on_hyphens=False)
+        lines += [wrapped, ""]
+    lines.append("Start with inspect_data.")
     return "\n".join(lines)
 
 

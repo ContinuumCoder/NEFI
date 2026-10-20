@@ -33,14 +33,23 @@ def builtin_defaults() -> dict[str, Any]:
     """The benchmark grid of the design (used when no configuration file is found)."""
     return {
         "tasks": list(TASK_NAMES),
-        "conditions": list(campaign.CONDITIONS),
+        "conditions": list(campaign.DEFAULT_CONDITIONS),
         "models": list(campaign.DEFAULT_MODELS),
         "seeds": campaign.DEFAULT_SEEDS,
         "max_rounds": campaign.DEFAULT_MAX_ROUNDS,
+        "real_max_rounds": campaign.REAL_MAX_ROUNDS,
         "size": "default",
         "out": "runs/scientist_bench",
         "external_conditions": ["scientist"],
     }
+
+
+def _rounds(max_rounds: int | None, d: dict[str, Any]) -> tuple[int, int]:
+    """``(simulated, real)`` experiments of the multi-round conditions: a given ``max_rounds``
+    applies to both, otherwise the configured defaults (6 and 12)."""
+    if max_rounds is not None:
+        return int(max_rounds), int(max_rounds)
+    return int(d["max_rounds"]), int(d["real_max_rounds"])
 
 
 def load_defaults(path: str | Path | None = None) -> dict[str, Any]:
@@ -106,13 +115,15 @@ def bench(
         seeds: number of seeds or explicit seeds.
         shard: ``"i/n"``.
         out: campaign directory.
-        max_rounds: experiments of the multi-round agent conditions.
+        max_rounds: experiments of the multi-round agent conditions (default: the configured
+            ``max_rounds``, 6, on simulated tasks and ``real_max_rounds``, 12, on real ones; a
+            given value applies to both).
         mock: ``True`` or a mock-script path: no language model is called.
         size: ``"default"`` or ``"tiny"`` (an integer grid size ≤ 16 means ``"tiny"``).
         budget: replaces each task's nefi budget per experiment.
         prepare: only write session directories for an external agent
             (:func:`~.campaign.prepare`) instead of running.
-        collect: only evaluate finished runs and the literal / oracle baselines
+        collect: only evaluate finished runs and run the missing fixed conditions
             (:func:`~.campaign.collect`).
         agent_model: name of the external agent's model (``prepare``).
         config: a YAML file with defaults.
@@ -138,6 +149,7 @@ def bench(
     if collect:
         collect_cmd(out_)
         return out_
+    rounds, real_rounds = _rounds(max_rounds, d)
     path = campaign.run_campaign(
         _pick(tasks, "tasks", d),
         _pick(conditions, "conditions", d),
@@ -145,10 +157,11 @@ def bench(
         _pick(seeds, "seeds", d),
         out_,
         shard=shard,
-        max_rounds=int(_pick(max_rounds, "max_rounds", d)),
+        max_rounds=rounds,
         mock=mock or None,
         size=task_size(size, d),
         budget=budget,
+        real_max_rounds=real_rounds,
     )
     return str(path)
 
@@ -181,15 +194,17 @@ def prepare_cmd(
     """
     d = load_defaults(config)
     out_ = str(_pick(out, "out", d))
+    rounds, real_rounds = _rounds(max_rounds, d)
     runs = campaign.prepare(
         _pick(tasks, "tasks", d),
         _pick(seeds, "seeds", d),
         out_,
         size=task_size(size, d),
         conditions=_pick(conditions, "external_conditions", d),
-        max_rounds=int(_pick(max_rounds, "max_rounds", d)),
+        max_rounds=rounds,
         budget=budget,
         agent_model=agent_model,
+        real_max_rounds=real_rounds,
     )
     return json.dumps(
         {
@@ -203,8 +218,9 @@ def prepare_cmd(
 
 
 def collect_cmd(out: str) -> str:
-    """Evaluate finished runs and the literal / oracle baselines (``scientist-bench
-    --collect``); returns the markdown report."""
+    """Evaluate finished runs and run the missing fixed conditions (literal, oracle and the
+    human baselines of the real tasks; ``scientist-bench --collect``); returns the markdown
+    report."""
     return campaign.collect(out)
 
 

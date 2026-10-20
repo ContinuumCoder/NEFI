@@ -325,8 +325,11 @@ class TaskBundle:
     budget: str = "default"
     arrays: dict[str, torch.Tensor] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
-    #: further YAML-safe entries of ``hidden.extra`` (e.g. a real task's ``expert_source``)
+    #: further YAML-safe entries of ``hidden.extra`` (e.g. a real task's ``reference_source``)
     hidden_extra: dict[str, Any] = field(default_factory=dict)
+    #: the noise model a user of the instrument would know (public, passed on as a hint;
+    #: :class:`~nefi.scientist.task.TaskData`); ``None`` says nothing about the noise
+    noise_model: str | dict[str, Any] | None = None
 
     @property
     def public_name(self) -> str:
@@ -337,14 +340,17 @@ class TaskBundle:
         """The :class:`nefi.scientist.task.Task` for this bundle.
 
         The public part carries a neutral instrument name (:data:`PUBLIC_NAMES`), the brief, the
-        data, the constants and the hold-out; :class:`~nefi.scientist.task.HiddenTruth` holds
-        the ground truth, the mechanism, the truth parameters (``params``), the rubric and the
-        oracle source, and ``hidden.extra`` the benchmark task name, the literal source and how
-        the data were made.
+        data, the constants and the hold-out (and ``meta["real_data"]`` for a recording of a
+        real instrument); :class:`~nefi.scientist.task.HiddenTruth` holds the ground truth, the
+        mechanism, the truth parameters (``params``), the rubric and the oracle source, and
+        ``hidden.extra`` the benchmark task name, the literal source and how the data were made.
         """
         from ..task import HiddenTruth, HoldoutSpec, Task, TaskData
 
         seed = int(self.meta.get("seed", 0))
+        public_meta: dict[str, Any] = {"seed": seed, "size": self.meta.get("size", "default")}
+        if self.rubric.get("real"):
+            public_meta["real_data"] = True
         holdout = HoldoutSpec.from_dict({"seed": seed, **self.holdout})
         hidden = HiddenTruth(
             gt=self.gt,
@@ -364,12 +370,12 @@ class TaskBundle:
             name=self.public_name,
             brief=self.brief,
             shape=self.shape,
-            data=TaskData(self.y, self.mask, self.noise_std, dict(self.known)),
+            data=TaskData(self.y, self.mask, self.noise_std, dict(self.known), self.noise_model),
             extent=self.extent,
             holdout=holdout,
             budget=self.budget,
             hidden=hidden,
-            meta={"seed": seed, "size": self.meta.get("size", "default")},
+            meta=public_meta,
         )
 
 
@@ -1976,7 +1982,10 @@ def deconv_wrong_width(seed: int, size: str) -> TaskBundle:
 #: inversion at the default budget to a few minutes on one GPU. ``expert_*`` are the expert
 #: model's constants, calibrated on the defect-free region of the default sequence with this
 #: discretization (``INTEGRATION_NOTES.md``); ``alpha_bounds`` is the diffusivity bracket of both
-#: reference models as multiples of the stated bulk value. ``tiny`` overrides for tests.
+#: reference models as multiples of the stated bulk value. ``option_*`` are the illustrative
+#: values of the brief's second solver example and ``expert_first_mm`` / ``expert_step_eps`` /
+#: ``expert_line_iters`` the expert's graded discretization (front depth cell, implicit steps
+#: growing with the age of the heated layer, depth-line iterations). ``tiny`` overrides for tests.
 REAL_PVC: dict[str, Any] = {
     "sequence": "Z_005",
     "path": ("pvc", "irtpvc"),
@@ -1995,6 +2004,13 @@ REAL_PVC: dict[str, Any] = {
     "literal_width_mm": 0.05,  # the literal model's surface flash: a layer much thinner than a cell
     "expert_width_mm": 0.21,  # depth width of the heated layer at the first post-flash frame
     "expert_robin_mm_s": 0.005,  # back-face h / (rho c) in mm/s (about 7 W/m^2K for PVC)
+    "expert_delay_s": 0.17,  # start of the expert's flash before the first frame (fitted)
+    "expert_first_mm": 0.1,  # the expert's front solver cell (graded depth cells)
+    "expert_step_eps": 0.03,  # implicit step / age of the heated layer (sub-step schedule)
+    "expert_line_iters": 2,
+    "option_first_mm": 0.1,  # the brief's second example (illustrative values)
+    "option_time_offset_s": 0.1,
+    "option_pulse_s": 0.005,
     "tiny": {
         "bin": 20,
         "frames_s": (0, 1, 2, 4),
@@ -2004,6 +2020,18 @@ REAL_PVC: dict[str, Any] = {
         "solver": "jacobi",
     },
 }
+
+
+def _pvc_schedule(n_steps: int, eps: float, delay_s: float) -> tuple[int, ...]:
+    """Implicit sub-steps per 1-s solver step growing with the age ``t + delay`` of the heated
+    layer (relative step ``eps``), trimmed after the last change (``HeatOperator`` repeats the
+    last entry)."""
+    counts = [max(1, math.ceil(1.0 / (eps * (k + 0.5 + delay_s)))) for k in range(n_steps)]
+    while len(counts) > 1 and counts[-1] == counts[-2]:
+        counts.pop()
+    return tuple(counts)
+
+
 # name patterns of the mechanisms the rubric records for the real thermography task
 _PVC_OFFSET = (
     "offset",
@@ -2156,8 +2184,9 @@ def forward(x, p):
 """
 )
 
-# the expert: App. H with the smooth fields of the instrument (flash profile, offset surface)
-_PVC_EXPERT = (
+# the previous reference: App. H with the smooth fields of the instrument (flash profile, offset
+# surface) on the uniform solver of the brief's first example
+_PVC_EXPERT_UNIFORM = (
     _PVC_HEAT_APP_H
     + """
 U = (torch.arange($n, dtype=torch.float32) + 0.5) / $n * 2.0 - 1.0  # in-plane, [-1, 1]
@@ -2200,6 +2229,69 @@ def forward(x, p):
     flash = flash + p["flash_quad_xy"] * ux * uy
     offset = p["offset"] + surface(p, "offset", ux, uy)
     return offset + p["gain"] * flash * HEAT({"alpha": x})
+"""
+)
+
+# the reference: the instrument's smooth fields (an offset surface, the flash profile entering
+# the initial temperature) with a fitted flash delay and back-face coefficient, on graded depth
+# cells with short steps after the flash and the front-face read-out
+_PVC_EXPERT = (
+    _PVC_COMMON
+    + """
+A_BULK = SCALES.unitless_alpha($alpha)  # the stated bulk diffusivity (unitless)
+H_UNIT = SCALES.t_total / (SCALES.L0 * 1000.0)  # face coefficients: mm/s -> unitless
+SUBSTEPS = $schedule  # implicit sub-steps per 1-s step: short steps right after the flash
+FLASH = nefi.operators.pde.FlashPulse(
+    1.0, time_offset=SCALES.unitless_time($delay), alpha=A_BULK
+)
+HEAT = nefi.operators.pde.HeatOperator(
+    nefi.Domain(($n, $n, $nz), ((0.0, $ext), (0.0, $ext), (0.0, 1.0))),
+    dt=SCALES.unitless_time(1.0),
+    n_steps=$n_steps,
+    obs_frames=OBS_FRAMES,
+    initial=FLASH,
+    bc=("$lateral", "$lateral", "robin"),
+    substeps=SUBSTEPS,
+    solver="line",
+    inner_iters=$line_iters,
+    depth_grading=SCALES.unitless_length($first),
+    readout="surface",
+)
+U = (torch.arange($n, dtype=torch.float32) + 0.5) / $n * 2.0 - 1.0  # in-plane, [-1, 1]
+
+PARAMS = {
+    "gain": {"init": $gain, "min": $gain_lo, "max": $gain_hi, "log": True},
+    "flash_delay_s": {"init": $delay, "min": 0.05, "max": 0.5, "log": True},
+    "h_back_mm_s": {"init": $h_back, "min": 0.0005, "max": 0.05, "log": True},
+    "flash_tilt_x": {"init": $f_x, "min": -0.5, "max": 0.5},
+    "flash_tilt_y": {"init": $f_y, "min": -0.5, "max": 0.5},
+    "flash_quad_xx": {"init": $f_xx, "min": -0.3, "max": 0.3},
+    "flash_quad_yy": {"init": $f_yy, "min": -0.3, "max": 0.3},
+    "offset": {"init": $offset, "min": $offset_lo, "max": $offset_hi},
+    "offset_x": {"init": $o_x, "min": -200.0, "max": 200.0},
+    "offset_y": {"init": $o_y, "min": -200.0, "max": 200.0},
+    "offset_xx": {"init": $o_xx, "min": -200.0, "max": 200.0},
+    "offset_yy": {"init": $o_yy, "min": -200.0, "max": 200.0},
+}
+PRIOR = "$prior"
+NOISE = "auto"
+REPRESENTATION = "neural"
+
+
+def forward(x, p):
+    u = U.to(x.device, x.dtype)
+    ux, uy = u[:, None], u[None, :]
+    flash = 1.0 + p["flash_tilt_x"] * ux + p["flash_tilt_y"] * uy
+    flash = flash + p["flash_quad_xx"] * ux**2 + p["flash_quad_yy"] * uy**2
+    offset = p["offset"] + p["offset_x"] * ux + p["offset_y"] * uy
+    offset = offset + p["offset_xx"] * ux**2 + p["offset_yy"] * uy**2
+    temperature = HEAT(
+        {"alpha": x},
+        robin_h=p["h_back_mm_s"] * H_UNIT,
+        time_offset=SCALES.unitless_time(p["flash_delay_s"]),
+        amplitude=flash,
+    )
+    return offset + p["gain"] * temperature
 """
 )
 
@@ -2270,9 +2362,11 @@ def pvc_task_from_frames(
     defect mask on the data grid (``defect_mask``: covered by more than half; ``defect_fraction``;
     ``defect_labels``: the dataset defect that covers each data pixel most), a rubric that only
     records which mechanisms a model contains, the literal model (the brief taken literally), the
-    expert model as ``oracle_source`` (NeFTY App. H via
-    :func:`~nefi.instances.thermal_tomography.realdata.pvc_overrides` with quadratic flash-profile
-    and offset surfaces, the best validated reference) and the plain App. H model as
+    hand-built reference model as ``oracle_source`` / ``hidden.extra["reference_source"]``
+    (NeFTY App. H via :func:`~nefi.instances.thermal_tomography.realdata.pvc_overrides` with
+    quadratic offset and flash-profile surfaces, a fitted flash delay and back-face coefficient,
+    on the graded solver of the brief's second example), the previous reference on the uniform
+    solver as ``hidden.extra["uniform_reference_source"]`` and the plain App. H model as
     ``hidden.extra["app_h_source"]``.
 
     Args:
@@ -2380,6 +2474,35 @@ def pvc_task_from_frames(
         {"T0": (n, n, nz), "alpha": (n, n, nz)},
         (n_t, n, n),
     )
+    # the second example: every option of the solver, with illustrative values
+    opt_sched = _pvc_schedule(steps, float(c["expert_step_eps"]), float(c["expert_delay_s"]))
+    flash_call = (
+        "FLASH = nefi.operators.pde.FlashPulse(1.0, "
+        f"time_offset=SCALES.unitless_time({_num(c['option_time_offset_s'])}), "
+        f"duration=SCALES.unitless_time({_num(c['option_pulse_s'])}))"
+    )
+    heat2_call = (
+        f"HEAT2 = nefi.operators.pde.HeatOperator(nefi.Domain(({n}, {n}, {nz}), "
+        f"((0, {ext:g}), (0, {ext:g}), (0, 1))), dt=SCALES.unitless_time(1.0), "
+        f'n_steps={steps}, obs_frames={obs}, initial=FLASH, bc=("periodic", "periodic", "robin"), '
+        f'substeps={opt_sched}, solver="line", inner_iters={int(c["expert_line_iters"])}, '
+        f"depth_grading=SCALES.unitless_length({_num(float(c['option_first_mm']) / 1000.0)}), "
+        'readout="surface")'
+    )
+    example2, example2_record = _code_example(
+        [
+            (flash_call, ""),
+            (heat2_call, ""),
+            (
+                'HEAT2({"alpha": alpha}, robin_h=h_back, front_h=h_front, time_offset=t_flash, '
+                "amplitude=amp_map)",
+                f"h_back, h_front, t_flash: 0-d tensors (e.g. parameters); amp_map: ({n}, {n}) "
+                f"tensor -> shape ({n_t}, {n}, {n})",
+            ),
+        ],
+        {"alpha": (n, n, nz), "h_back": (), "h_front": (), "t_flash": (), "amp_map": (n, n)},
+        (n_t, n, n),
+    )
     times_txt = ", ".join(f"{t:g}" for t in times[:-1]) + f" and {times[-1]:g}"
     brief = (
         f"Pulsed (flash) thermography of a PVC plate, {c['plate_mm']:g} mm x {c['plate_mm']:g} mm "
@@ -2412,6 +2535,34 @@ def pvc_task_from_frames(
         'solver: bc, one entry per axis, "periodic" or "neumann" (no flux), and for the depth '
         'axis also "robin" (a flux -robin_h * T through the back face), with robin_h; the '
         "default is periodic in-plane and no flux through both faces.\n\n"
+        "More options of the solver and of its call (none is needed to run it; the values are "
+        "illustrative):\n\n"
+        f"{example2}\n\n"
+        "* depth_grading=d: the solver's depth cells grow geometrically from d (unitless) at "
+        f"the front face to the back face (depth_cells=m sets their number, default {nz}); "
+        f"alpha stays on the uniform ({n}, {n}, {nz}) grid and is averaged onto those cells. "
+        "depth_spacing=(h_1, ..., h_m) gives the cells explicitly (unitless thicknesses, "
+        "summing to 1).\n"
+        "* substeps may give one count per 1-s step (a shorter tuple repeats its last entry): "
+        "short implicit steps where the temperature changes fast, longer ones later. "
+        'solver="line" solves every column of depth cells exactly in each iteration (two '
+        'iterations suffice here); "jacobi" and "chebyshev" need more iterations on thin cells.\n'
+        "* nefi.operators.pde.FlashPulse(energy, time_offset=t1, duration=t2, alpha=a): the heat "
+        "energy per unit face area (the depth integral of T: temperature x unitless length) "
+        "enters the front face at a constant rate from t1 before step 0 until t1 - t2 before "
+        "step 0, into material of diffusivity a (default: the solver's front cells); t2 = 0 "
+        "gives the layer UniformFlash(energy * sqrt(2 / pi) / w, w) with w = sqrt(2 a t1). A "
+        "time_offset passed to the call replaces t1 and may be a tensor.\n"
+        f"* robin_h=h and front_h=h (call arguments: floats, 0-d or ({n}, {n}) tensors such as "
+        'parameters): fluxes -h * T through the back face (needs bc ending in "robin") and '
+        "through the front face. h is h_phys / (rho c) in solver units: a value v in m/s is "
+        "v * SCALES.t_total / SCALES.L0.\n"
+        f"* amplitude=m (call argument: 0-d or a ({n}, {n}) tensor) multiplies the initial "
+        "temperature in-plane.\n"
+        '* readout="surface" returns the temperature of the front face itself instead of the '
+        "average over the first depth cell (the two differ when the heated layer is not much "
+        "thicker than that cell); it needs UniformFlash or FlashPulse as the initial "
+        "condition.\n\n"
         f"Unknown: the unitless diffusivity alpha on the ({n}, {n}, {nz}) grid (the in-plane "
         "axes of the data, then depth)."
     )
@@ -2473,13 +2624,13 @@ def pvc_task_from_frames(
     offset_init = np.clip(cold_fit[1:], -180.0, 180.0)
     surfaces = {f"f_{k}": _num(v) for k, v in zip(("x", "y", "xx", "yy", "xy"), flash_init)}
     surfaces |= {f"o_{k}": _num(v) for k, v in zip(("x", "y", "xx", "yy", "xy"), offset_init)}
-    expert = _model(
-        "Expert model: NeFTY App. H (convective Robin back face, zero-flux in-plane boundaries "
-        "of the cropped window, a front-face flash) with the smooth fields of the instrument: "
-        "raw counts = an offset surface + gain x a flash profile x the front-face temperature, "
-        "both surfaces quadratic in the in-plane coordinates and started at the cold image and "
-        "the first frame's rise.",
-        _PVC_EXPERT,
+    uniform_reference = _model(
+        "Previous reference model: NeFTY App. H (convective Robin back face, zero-flux in-plane "
+        "boundaries of the cropped window, a front-face flash) with the smooth fields of the "
+        "instrument: raw counts = an offset surface + gain x a flash profile x the front-face "
+        "temperature, both surfaces quadratic in the in-plane coordinates and started at the "
+        "cold image and the first frame's rise; uniform depth cells.",
+        _PVC_EXPERT_UNIFORM,
         **{
             **expert_values,
             "gain": _num(g0),
@@ -2488,6 +2639,37 @@ def pvc_task_from_frames(
             "offset": _num(float(cold_fit[0])),
         },
         **surfaces,
+    )
+    # the reference: a flash `delay` s before the first frame, i.e. a Gaussian layer of width
+    # sqrt(2 a delay) whose face value is energy * sqrt(2 / pi) / width; the gain starts at the
+    # first frame's rise per unit energy
+    delay = float(c["expert_delay_s"])
+    face_per_energy = math.sqrt(2.0 / math.pi) / math.sqrt(2.0 * a_sim * delay / times[-1])
+    g_ref = max(float(rise_fit[0]) / face_per_energy, 1e-6)
+    expert = _model(
+        "Reference model: raw counts = an offset surface + gain x the front-face temperature of "
+        "a flash that starts a fitted delay before the first frame, with a smooth in-plane flash "
+        "profile (both surfaces quadratic in the in-plane coordinates, started at the cold image "
+        "and the first frame's rise), a convective back face with a fitted coefficient and "
+        "zero-flux in-plane boundaries of the cropped window; graded depth cells, short implicit "
+        "steps after the flash and the front-face read-out.",
+        _PVC_EXPERT,
+        **{
+            **values,
+            "lateral": over["bc_lateral"],
+            "schedule": str(_pvc_schedule(steps, float(c["expert_step_eps"]), delay)),
+            "delay": _num(delay),
+            "line_iters": str(int(c["expert_line_iters"])),
+            "first": _num(float(c["expert_first_mm"]) / 1000.0),
+            "gain": _num(g_ref),
+            "gain_lo": _num(g_ref / 10.0),
+            "gain_hi": _num(g_ref * 10.0),
+            "h_back": _num(float(c["expert_robin_mm_s"])),
+            "offset": _num(float(cold_fit[0])),
+            "offset_lo": _num(ambient - 1500.0),
+            "offset_hi": _num(ambient + 1500.0),
+        },
+        **{k: v for k, v in surfaces.items() if not k.endswith("xy")},
     )
     rubric = {
         "real": True,
@@ -2588,7 +2770,7 @@ def pvc_task_from_frames(
         y=y.float(),
         noise_std=None,
         known=known,
-        holdout={"kind": "random", "fraction": 0.1},
+        holdout={"kind": "slices", "axis": 0, "every": 4},  # whole frames 2, 6, 10 (3 of 12)
         gt=None,
         mechanism="real instrument; not planted",
         truth_params={},
@@ -2610,9 +2792,14 @@ def pvc_task_from_frames(
             "frame_indices": idx,
             "pre_flash_level": ambient,
             "defects": int(n_comp),
-            "code_examples": [example_record],
+            "code_examples": [example_record, example2_record],
         },
-        hidden_extra={"expert_source": expert, "app_h_source": app_h},
+        hidden_extra={
+            "reference_source": expert,
+            "expert_source": expert,  # the former name of the reference model
+            "app_h_source": app_h,
+            "uniform_reference_source": uniform_reference,
+        },
     )
 
 
@@ -2706,6 +2893,9 @@ REAL_CT: dict[str, dict[str, Any]] = {
         "tiny": {"bin": 32, "n": 64},
     },
 }
+#: Hold-out of the real CT tasks: whole projections, every 6th (views 3, 9, ..., 117: 20 of 120),
+#: so ``chi_holdout`` measures how well a model predicts projections it never saw.
+REAL_CT_HOLDOUT: dict[str, Any] = {"kind": "slices", "axis": 0, "every": 6}
 #: The data files of the real CT tasks under ``$NEFI_DATA`` (``name -> {file: variable}``).
 REAL_CT_FILES: dict[str, dict[str, str]] = {
     "walnut": {"FullSizeSinograms.mat": "sinogram120", "GroundTruthReconstruction.mat": "FBP1200"},
@@ -3133,11 +3323,11 @@ def walnut_task_from_arrays(
         **v["src"],
     )
     expert = _model(
-        "Expert model: the readings are transmitted intensities, (I0 - d) exp(-(L + b L^2)) + d "
-        "blurred along the detector, with the open-beam level I0 of every projection read off "
-        "its outer bins (times a fitted flat-field gradient across the detector), a dark offset "
-        "d, a quadratic beam-hardening term b, and the line integrals L of the nominal fan-beam "
-        "geometry with a fitted detector shift (centre of rotation); weak TV prior.",
+        "Reference model: the readings are transmitted intensities, (I0 - d) exp(-(L + b L^2)) "
+        "+ d blurred along the detector, with the open-beam level I0 of every projection read "
+        "off its outer bins (times a fitted flat-field gradient across the detector), a dark "
+        "offset d, a quadratic beam-hardening term b, and the line integrals L of the nominal "
+        "fan-beam geometry with a fitted detector shift (centre of rotation); weak TV prior.",
         _WALNUT_EXPERT,
         k=str(k),
         i0=_tuple_lines(i0),
@@ -3171,7 +3361,7 @@ def walnut_task_from_arrays(
             "pixel_mm": v["pixel"],
             "tube_kv": int(c["kv"]),
         },
-        holdout={"kind": "random", "fraction": 0.1},
+        holdout=dict(REAL_CT_HOLDOUT),
         gt=torch.as_tensor(gt, dtype=torch.float32),
         mechanism="real instrument; not planted",
         truth_params={},
@@ -3189,7 +3379,13 @@ def walnut_task_from_arrays(
             "seed": int(seed),
             "size": size,
         },
-        hidden_extra={"expert_source": expert, "reference": reference_text, "dataset": dataset},
+        hidden_extra={
+            "reference_source": expert,
+            "expert_source": expert,  # the former name of the reference model
+            "reference": reference_text,
+            "dataset": dataset,
+            "ct_data": "readings",  # raw detector readings: the human baselines log-transform
+        },
     )
 
 
@@ -3354,10 +3550,10 @@ def lotus_task_from_arrays(
         **v["src"],
     )
     expert = _model(
-        "Expert model: the exported projections are attenuation line integrals L of the nominal "
-        "fan-beam geometry with a fitted detector shift (centre of rotation), plus a quadratic "
-        "beam-hardening term b L^2 and a constant air offset (started at the mean of the outer "
-        "bins); weak TV prior.",
+        "Reference model: the exported projections are attenuation line integrals L of the "
+        "nominal fan-beam geometry with a fitted detector shift (centre of rotation), plus a "
+        "quadratic beam-hardening term b L^2 and a constant air offset (started at the mean of "
+        "the outer bins); weak TV prior.",
         _LOTUS_EXPERT,
         offset=_num(offset0),
         **v["src"],
@@ -3389,7 +3585,7 @@ def lotus_task_from_arrays(
             "pixel_mm": v["pixel"],
             "tube_kv": int(c["kv"]),
         },
-        holdout={"kind": "random", "fraction": 0.1},
+        holdout=dict(REAL_CT_HOLDOUT),
         gt=torch.as_tensor(gt, dtype=torch.float32),
         mechanism="real instrument; not planted",
         truth_params={},
@@ -3405,7 +3601,13 @@ def lotus_task_from_arrays(
             "seed": int(seed),
             "size": size,
         },
-        hidden_extra={"expert_source": expert, "reference": reference_text, "dataset": dataset},
+        hidden_extra={
+            "reference_source": expert,
+            "expert_source": expert,  # the former name of the reference model
+            "reference": reference_text,
+            "dataset": dataset,
+            "ct_data": "projections",  # exported by the scanner software, already logarithmic
+        },
     )
 
 
@@ -3420,6 +3622,7 @@ __all__ = [
     "PUBLIC_NAMES",
     "REAL_CT",
     "REAL_CT_FILES",
+    "REAL_CT_HOLDOUT",
     "REAL_TASK_NAMES",
     "SIZES",
     "TASK_NAMES",

@@ -66,7 +66,7 @@ from .evidence import (
     rank_packets,
 )
 from .llm import Usage
-from .model_spec import ModelSpec, check_source
+from .model_spec import ModelSpec, check_source, noise_label
 from .notebook import Notebook, Transcript, markdown_table, now_iso
 from .sandbox import SandboxLimits
 from .sandbox import run as sandbox_run
@@ -1136,15 +1136,16 @@ class Session:
         )
         nb.heading("Brief")
         nb.quote(task.brief)
-        nb.bullets(
-            {
-                "unknown": f"`{task.field_name}` on {tuple(task.shape)}",
-                "measurement": f"{tuple(s['data']['shape'])}, {s['data']['dtype']}, "
-                f"{100 * s['data']['observed_fraction']:.0f} % observed",
-                "noise σ": s["data"]["noise_std"] if s["data"]["noise_std"] else "unknown",
-                "known constants": s["known"] or "none",
-            }
-        )
+        items: dict[str, Any] = {
+            "unknown": f"`{task.field_name}` on {tuple(task.shape)}",
+            "measurement": f"{tuple(s['data']['shape'])}, {s['data']['dtype']}, "
+            f"{100 * s['data']['observed_fraction']:.0f} % observed",
+            "noise σ": s["data"]["noise_std"] if s["data"]["noise_std"] else "unknown",
+        }
+        if s["data"].get("noise_model") is not None:
+            items["noise model (stated)"] = noise_label(s["data"]["noise_model"])
+        items["known constants"] = s["known"] or "none"
+        nb.bullets(items)
         self.transcript.log(
             "session_init",
             task=task.name,
@@ -1189,7 +1190,7 @@ class Session:
         nb.bullets(
             {
                 "prior": f"`{spec.prior}`",
-                "noise": spec.noise,
+                "noise": noise_label(spec.noise),
                 "representation": spec.representation,
                 "budget": spec.budget if spec.budget is not None else "task budget",
             }

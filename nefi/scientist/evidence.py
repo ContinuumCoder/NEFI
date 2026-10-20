@@ -5,7 +5,12 @@ observed entries is held out of the fit. :func:`compute_evidence` then measures
 
 * **data fit against the noise floor** — ``χ = RMSE / σ`` on the fitted and on the held-out
   entries (``σ`` known, or estimated from the data; for ``NOISE = "poisson"`` the per-entry
-  Poisson standard deviation ``sqrt(prediction)``);
+  Poisson standard deviation ``sqrt(prediction)``; for a signal-dependent ``NOISE`` dict the
+  per-entry σ of the prediction, ``a + b·|prediction|`` or ``sqrt(gain·max(prediction, 0) +
+  read²)``, :func:`noise_sigma`), and ``sigma_data``, the noise level of the data themselves
+  (known or estimated, the same for every model) for comparison; with a hold-out of whole
+  slices (projections, frames) also χ of every slice along that axis (``chi_slices``), so
+  ``chi_holdout`` measures the prediction of slices the fit never saw;
 * **residual structure** (:class:`ResidualStats`, residual ``r = y − prediction`` in units of
   ``σ`` on the fitted entries) — moments, lag-1 autocorrelation along every axis, the energy
   fraction below a quarter of the Nyquist frequency relative to white noise, the correlation
@@ -72,6 +77,108 @@ BEST_RULES: dict[str, str] = {
 }
 #: per-slice statistics of ``inspect_data`` cover at most this many slices
 MAX_FRAMES = 64
+#: the agent view lists the χ of every fitted slice up to this many slices (else a summary)
+MAX_SLICES_LISTED = 24
+#: per-entry σ of a signal-dependent noise model never falls below this fraction of its median
+#: over the fitted entries (a prediction or datum at zero would give σ = 0)
+SIGMA_FLOOR = 1e-3
+
+
+def noise_sigma(noise: Mapping[str, Any], level: Any, *, floor: float | None = None) -> np.ndarray:
+    """Per-entry σ of a signal-dependent noise model at the signal ``level``.
+
+    ``{"kind": "affine", "a": a, "b": b}``: ``σ = a + b·|level|``;
+    ``{"kind": "poisson_gaussian", "gain": g, "read": r}``: ``σ² = g·max(level, 0) + r²``.
+    Entries are floored at ``floor`` (default: :data:`SIGMA_FLOOR` × the median σ, at least
+    1e-12), so a zero prediction cannot give σ = 0.
+
+    Example::
+
+        noise_sigma({"kind": "affine", "a": 2.0, "b": 0.01}, np.array([0.0, 1000.0]))  # [2, 12]
+    """
+    v = _np64(level)
+    kind = str(noise.get("kind"))
+    if kind == "affine":
+        s = float(noise["a"]) + float(noise["b"]) * np.abs(v)
+    elif kind == "poisson_gaussian":
+        s = np.sqrt(float(noise["gain"]) * np.maximum(v, 0.0) + float(noise["read"]) ** 2)
+    else:
+        raise ValueError(f"unknown signal-dependent noise model {noise!r}")
+    if floor is None:
+        med = float(np.median(s)) if s.size else 0.0
+        floor = max(SIGMA_FLOOR * med, 1e-12)
+    return np.maximum(s, float(floor))
+
+
+def _noise_text(noise: Mapping[str, Any]) -> str:
+    kind = str(noise.get("kind"))
+    if kind == "affine":
+        return (
+            f"affine σ = a + b·|prediction| per entry (a = {noise['a']:.4g}, b = {noise['b']:.4g})"
+        )
+    return (
+        "poisson_gaussian σ² = gain·max(prediction, 0) + read² per entry "
+        f"(gain = {noise['gain']:.4g}, read = {noise['read']:.4g})"
+    )
+
+
+def sigma_map(
+    noise_model: str | float,
+    pred: Any,
+    sigma: float,
+    fit: Any = None,
+    *,
+    noise_params: Mapping[str, float] | None = None,
+) -> tuple[np.ndarray, float, str | None]:
+    """Per-entry σ of the χ values for a model's noise: ``(σ map, representative σ, source)``.
+
+    ``"poisson"``: ``sqrt(prediction)`` (floored at 0.1 % of the mean fitted level);
+    ``"affine"`` / ``"poisson_gaussian"``: :func:`noise_sigma` of the prediction with
+    ``noise_params``; anything else: the constant ``sigma``. The representative σ is the
+    Poisson ``sqrt(mean prediction)`` or the RMS of the map over the ``fit`` entries; ``source``
+    replaces the packet's ``sigma_source`` (``None``: keep it).
+    """
+    pr = _np64(pred)
+    fit_m = np.ones(pr.shape, bool) if fit is None else _mask(fit, pr.shape)
+    kind = str(noise_model)
+    if kind == "poisson":
+        level = float(np.mean(np.abs(pr[fit_m]))) if fit_m.any() else 1.0
+        s = np.sqrt(np.maximum(pr, max(1e-6, 1e-3 * level)))
+        rep = float(np.sqrt(max(np.mean(np.maximum(pr[fit_m], 0.0)), 1e-12)))
+        return s, rep, "poisson (sqrt of the prediction, per entry)"
+    if kind in ("affine", "poisson_gaussian"):
+        params = {"kind": kind, **dict(noise_params or {})}
+        raw = noise_sigma(params, pr, floor=1e-300)
+        med = float(np.median(raw[fit_m])) if fit_m.any() else float(np.median(raw))
+        s = np.maximum(raw, max(SIGMA_FLOOR * med, 1e-12))
+        rep = float(np.sqrt(np.mean(s[fit_m] ** 2))) if fit_m.any() else float(np.mean(s))
+        return s, rep, _noise_text(params)
+    return np.full(pr.shape, float(sigma)), float(sigma), None
+
+
+def slice_chi(
+    r: np.ndarray, s_map: np.ndarray, obs: np.ndarray, hold: np.ndarray, axis: int
+) -> list[dict[str, Any]]:
+    """χ = RMS(r / σ) of every slice along ``axis`` over its observed entries, with ``rmse``,
+    the number of entries ``n`` and whether the slice is held out (any held-out entry)."""
+    ax = int(axis) % r.ndim
+    out = []
+    for k in range(r.shape[ax]):
+        sl = [slice(None)] * r.ndim
+        sl[ax] = k
+        sl = tuple(sl)
+        m = obs[sl]
+        n = int(m.sum())
+        rk = r[sl][m]
+        entry: dict[str, Any] = {
+            "index": k,
+            "held_out": bool(hold[sl].any()),
+            "n": n,
+            "chi": float(np.sqrt(np.mean((rk / s_map[sl][m]) ** 2))) if n else None,
+            "rmse": float(np.sqrt(np.mean(rk**2))) if n else None,
+        }
+        out.append(entry)
+    return out
 
 
 def _f(v: Any) -> float | None:
@@ -387,6 +494,13 @@ class EvidencePacket:
     estimates within 5 % of a bracket edge (in the parameter's own coordinate: log space for
     ``log: true``); ``param_sensitivity`` is the relative change of the misfit for ±10 % of each
     estimate with the field fixed, which is not meaningful for parameters near zero.
+
+    ``noise_params`` holds the parameters of a signal-dependent noise model (``noise_model``
+    ``"affine"`` / ``"poisson_gaussian"``), whose per-entry σ of the prediction the χ values use;
+    ``sigma_data`` is the noise level of the data themselves (known, or estimated from all
+    observed entries: the same for every model). With a hold-out of whole slices
+    (``holdout_kind = "slices"``) ``slice_axis`` names the axis and ``chi_slices`` lists, for
+    every slice along it, ``{"index", "held_out", "n", "chi", "rmse"}``.
     """
 
     model_id: str
@@ -413,6 +527,11 @@ class EvidencePacket:
     params_at_bound: dict[str, str] = dc_field(default_factory=dict)
     accepted: bool = False
     recon: str | None = None
+    noise_params: dict[str, float] = dc_field(default_factory=dict)
+    sigma_data: float | None = None
+    holdout_kind: str = ""
+    slice_axis: int | None = None
+    chi_slices: list[dict[str, Any]] = dc_field(default_factory=list)
 
     @property
     def structure(self) -> float:
@@ -458,12 +577,35 @@ class EvidencePacket:
         row["params"] = _round(dict(self.params))
         return row
 
+    def slice_view(self) -> dict[str, Any] | None:
+        """Per-slice χ for the agent: every held-out slice, and every fitted slice (or, with
+        more than :data:`MAX_SLICES_LISTED` of them, their range and the three worst);
+        ``None`` without a slice hold-out."""
+        if self.slice_axis is None or not self.chi_slices:
+            return None
+        held = {str(s["index"]): _round(s["chi"]) for s in self.chi_slices if s.get("held_out")}
+        fitted = [s for s in self.chi_slices if not s.get("held_out") and s.get("chi") is not None]
+        out: dict[str, Any] = {"axis": self.slice_axis, "held_out": held}
+        if len(fitted) <= MAX_SLICES_LISTED:
+            out["fitted"] = {str(s["index"]): _round(s["chi"]) for s in fitted}
+        elif fitted:
+            chis = np.array([float(s["chi"]) for s in fitted])
+            worst = sorted(fitted, key=lambda s: -float(s["chi"]))[:3]
+            out["fitted"] = {
+                "n": len(fitted),
+                "min": _round(float(chis.min())),
+                "median": _round(float(np.median(chis))),
+                "max": _round(float(chis.max())),
+                "worst": {str(s["index"]): _round(s["chi"]) for s in worst},
+            }
+        return out
+
     def agent_view(self, mode: str = "full") -> dict[str, Any]:
         """The packet as the agent sees it.
 
         ``mode="misfit_only"`` keeps the fit on the fitted entries, the parameters, the field
-        and the run, and hides the hold-out, the residual structure, the score and the
-        acceptance (they are still computed and stored in the session's records).
+        and the run, and hides the hold-out (and the per-slice χ), the residual structure, the
+        score and the acceptance (they are still computed and stored in the session's records).
         """
         v: dict[str, Any] = {"model_id": self.model_id, "ok": self.ok}
         if not self.ok:
@@ -475,15 +617,22 @@ class EvidencePacket:
             noise_model=self.noise_model,
             sigma=_round(self.sigma),
             sigma_source=self.sigma_source,
-            n_fit=self.n_fit,
-            rmse_fit=_round(self.rmse_fit),
-            chi_fit=_round(self.chi_fit),
         )
+        if self.noise_params:
+            v["noise_params"] = _round(dict(self.noise_params))
+        if self.sigma_data is not None:
+            v["sigma_data"] = _round(self.sigma_data)
+        v.update(n_fit=self.n_fit, rmse_fit=_round(self.rmse_fit), chi_fit=_round(self.chi_fit))
         if full:
             v.update(
                 n_holdout=self.n_holdout,
                 rmse_holdout=_round(self.rmse_holdout),
                 chi_holdout=_round(self.chi_holdout),
+            )
+            slices = self.slice_view()
+            if slices is not None:
+                v["chi_by_slice"] = slices
+            v.update(
                 score=_round(self.score),
                 accepted=self.accepted,
                 residual=_round(asdict(self.residual)) if self.residual else None,
@@ -568,6 +717,13 @@ def make_verdict(p: EvidencePacket) -> str:
         return "no comparable data (the prediction does not match the data)"
     which = "holdout" if p.chi_holdout is not None else "fit"
     parts = [f"χ_{which} {chi:.2f} ({chi_band(chi, p.sigma_source.startswith('estimated'))})"]
+    held = [s for s in p.chi_slices if s.get("held_out") and s.get("chi") is not None]
+    if p.chi_holdout is not None and held:
+        worst = max(held, key=lambda s: float(s["chi"]))
+        parts.append(
+            f"{len(held)} held-out slices along axis {p.slice_axis} (worst: slice "
+            f"{worst['index']}, χ {float(worst['chi']):.2f})"
+        )
     if (
         p.chi_holdout is not None
         and p.chi_fit is not None
@@ -664,6 +820,10 @@ def compute_evidence(
     n_params: int = 0,
     figures: Mapping[str, str] | None = None,
     recon: str | None = None,
+    noise_params: Mapping[str, float] | None = None,
+    sigma_data: float | None = None,
+    holdout_kind: str = "",
+    slice_axis: int | None = None,
 ) -> EvidencePacket:
     """Build the packet of one experiment from data, prediction and masks.
 
@@ -673,7 +833,13 @@ def compute_evidence(
         observed, holdout: boolean masks (held-out entries are observed and never fitted).
         sigma: noise standard deviation (known, or estimated from the data).
         sigma_source: ``"known"`` or ``"estimated (<method>)"``.
-        noise_model: the model's ``NOISE``; ``"poisson"`` uses ``sqrt(prediction)`` per entry.
+        noise_model: the model's ``NOISE``; ``"poisson"`` uses ``sqrt(prediction)`` per entry,
+            ``"affine"`` / ``"poisson_gaussian"`` the per-entry σ of the prediction under
+            ``noise_params`` (:func:`noise_sigma`).
+        noise_params: ``{"a", "b"}`` / ``{"gain", "read"}`` of a signal-dependent model.
+        sigma_data: the data's own noise level (default ``sigma``), reported for comparison.
+        holdout_kind: ``"random"`` / ``"slices"`` (recorded).
+        slice_axis: axis of a whole-slice hold-out: adds χ per slice (``chi_slices``).
         params, param_sensitivity, params_at_bound, field, run, n_params, figures, recon: the
             remaining packet fields.
 
@@ -686,6 +852,9 @@ def compute_evidence(
     """
     y_ = _np64(y)
     pr = _np64(pred)
+    signal_noise = str(noise_model) in ("affine", "poisson_gaussian")
+    if signal_noise and not noise_params:
+        raise ValueError(f"noise model {noise_model!r} needs its noise_params")
     base = dict(
         params=dict(params or {}),
         param_sensitivity=dict(param_sensitivity or {}),
@@ -696,6 +865,10 @@ def compute_evidence(
         figures=dict(figures or {}),
         noise_model=str(noise_model),
         recon=recon,
+        noise_params={k: float(v) for k, v in (noise_params or {}).items() if k != "kind"},
+        sigma_data=_f(sigma if sigma_data is None else sigma_data),
+        holdout_kind=str(holdout_kind or ""),
+        slice_axis=None if slice_axis is None else int(slice_axis) % max(1, y_.ndim),
     )
     if pr.shape != y_.shape:
         p = EvidencePacket.failure(
@@ -713,14 +886,10 @@ def compute_evidence(
             setattr(p, k, v)
         return p
     r = y_ - pr
-    if str(noise_model) == "poisson":
-        level = float(np.mean(np.abs(pr[fit]))) if fit.any() else 1.0
-        s_map = np.sqrt(np.maximum(pr, max(1e-6, 1e-3 * level)))
-        sigma_rep = float(np.sqrt(max(np.mean(np.maximum(pr[fit], 0.0)), 1e-12)))
-        sigma_source = "poisson (sqrt of the prediction, per entry)"
-    else:
-        s_map = np.full(y_.shape, float(sigma))
-        sigma_rep = float(sigma)
+    s_map, sigma_rep, source = sigma_map(
+        noise_model, pr, sigma, fit, noise_params=base["noise_params"]
+    )
+    sigma_source = source or sigma_source
 
     def misfit(mask: np.ndarray) -> tuple[float | None, float | None]:
         if not mask.any():
@@ -731,6 +900,8 @@ def compute_evidence(
     rmse_fit, chi_fit = misfit(fit)
     rmse_hold, chi_hold = misfit(hold)
     res = residual_stats(r, fit, sigma=s_map, prediction=pr)
+    if base["slice_axis"] is not None:
+        base["chi_slices"] = slice_chi(r, s_map, obs, hold, base["slice_axis"])
     p = EvidencePacket(
         model_id=model_id,
         ok=True,
@@ -1189,6 +1360,7 @@ __all__ = [
     "is_accepted",
     "make_verdict",
     "misfit_rank",
+    "noise_sigma",
     "plot_data",
     "plot_fit_curve",
     "plot_panel",
@@ -1197,4 +1369,6 @@ __all__ = [
     "rank_packets",
     "residual_stats",
     "selection_score",
+    "sigma_map",
+    "slice_chi",
 ]

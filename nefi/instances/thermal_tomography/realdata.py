@@ -229,13 +229,18 @@ def pvc_overrides(
     lateral: str = "neumann",
     alpha_contrast: float = 50.0,
     flash_width_z: float | None = None,
+    front_h: float = 0.0,
+    depth_grading_m: float | None = None,
+    readout: str | None = None,
 ) -> dict[str, Any]:
     """The three PVC adaptations of App. H.2 as config overrides.
 
-    Uniform front-face flash, convective Robin back face (``robin_h`` in unitless form, i.e.
-    ``h_phys · L0 / k``-style calibration is the caller's job), lateral Neumann boundaries for
-    cropped recordings, and diffusivity bounds ``[α_sim / alpha_contrast, 2 α_sim]`` around the
-    unitless bulk value.
+    Uniform front-face flash, convective Robin back face (``robin_h`` in unitless form,
+    ``h_phys / (ρ c_p) · t_total / L0``; see :class:`~nefi.operators.pde.BoundarySpec`), lateral
+    Neumann boundaries for cropped recordings, and diffusivity bounds
+    ``[α_sim / alpha_contrast, 2 α_sim]`` around the unitless bulk value. Optional: a front-face
+    coefficient ``front_h`` (unitless), solver depth cells graded from ``depth_grading_m``
+    (metres) at the front face, and the front-face ``readout="surface"``.
     """
     a = scales.fourier_number
     out: dict[str, Any] = {
@@ -251,6 +256,12 @@ def pvc_overrides(
     }
     if flash_width_z is not None:
         out["flash_width_z"] = float(flash_width_z)
+    if front_h:
+        out["front_h"] = float(front_h)
+    if depth_grading_m is not None:
+        out["depth_grading"] = scales.unitless_length(float(depth_grading_m))
+    if readout is not None:
+        out["readout"] = str(readout)
     return out
 
 

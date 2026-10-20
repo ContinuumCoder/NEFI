@@ -68,7 +68,10 @@ code 1 the printed `errors` list the problems with line numbers; fix the draft a
 **4 · Experiment.** `scientist-session-experiment RUN_DIR v{k}` inverts the data with the model
 in a sandbox (held-out entries never enter the fit) and prints the evidence packet with the
 paths of its figures. Each call uses one of the `--rounds` experiments, also when the model fails
-or the inversion is stopped at the wall-clock limit.
+or the inversion is stopped at the wall-clock limit. The hold-out is stated in `PROTOCOL.md`:
+random entries (10 % on the simulated tasks) or whole slices of the data — every 6th projection
+of a CT scan, three of the twelve frames of a thermography movie on the real tasks — and then
+`chi_holdout` measures how well the model predicts projections or frames the fit never saw.
 
 **5 · Analyze and decide.** Read the packet and the figures:
 
@@ -109,12 +112,14 @@ session and writes `outcome.json`. `--summary`: what was tested and what the evi
 |---|---|
 | `ok`, `error` | whether the inversion ran; the error with the model-file lines of the traceback otherwise |
 | `verdict` | one line: noise-floor band of χ, over-fitting, residual structure, parameters at bounds, acceptance |
-| `sigma`, `sigma_source`, `noise_model` | the noise level used for χ: `known`, `estimated (…)`, or per-entry Poisson σ |
+| `sigma`, `sigma_source`, `noise_model`, `noise_params` | the noise level used for χ: `known`, `estimated (…)`, per-entry Poisson σ, or the per-entry σ of a signal-dependent `NOISE` dict at the prediction (then `sigma` is its RMS over the fitted entries and `noise_params` its numbers) |
+| `sigma_data` | the noise level of the data themselves (known, or estimated from all observed entries): the same for every model, for comparison with `sigma` |
 | `chi_fit`, `chi_holdout`, `rmse_fit`, `rmse_holdout`, `n_fit`, `n_holdout` | misfit on fitted and held-out entries |
+| `chi_by_slice` | with a hold-out of whole slices: χ of every held-out slice (`held_out`, by index) and of the fitted slices (all of them up to 24, else `min` / `median` / `max` and the three `worst`); the verdict names the worst held-out slice |
 | `residual` | `mean`, `std`, `skew`, `kurtosis`, `frac_beyond_3sigma`, `lag1_autocorr`, `low_freq_fraction` / `low_freq_white` / `low_freq_excess`, `corr_with_prediction`, `variance_trend`, `edge_ratio`, `by_prediction`, `structure_score` |
 | `score`, `accepted` | selection score and acceptance |
 | `params`, `params_at_bound`, `param_sensitivity`, `n_params` | nuisance estimates (natural units); the ones within 5 % of a bracket edge, measured in the parameter's own coordinate (log space for `log: true`); the relative misfit change for a relative ±10 % change with the field fixed (not meaningful for parameters near zero); count |
-| `field`, `run` | reconstruction statistics; steps, stop reasons (`discrepancy`: the noise floor, RMSE ≤ σ or a mean Poisson deviance ≤ 1 per fitted entry), time, device, data-loss curve, nefi's decisions |
+| `field`, `run` | reconstruction statistics; steps, stop reasons (`discrepancy`: the noise floor, RMSE ≤ σ, a mean Poisson deviance ≤ 1 or a mean (residual / σ)² ≤ 1 per fitted entry), time, device, data-loss curve, nefi's decisions |
 | `figures`, `status` | `panel`, `residual_spectrum`, `fit_curve` (paths); experiments used and the best model so far with the rule that chose it |
 
 Figures for data with more than two axes show up to three rows, the first, middle and last
@@ -145,7 +150,8 @@ command to finish), `active_seconds` (wall-clock time of the experiments), `seco
 | residual correlated with the prediction, a trend across `by_prediction`, a curved data-versus-prediction scatter | a gain or a nonlinearity (saturation, exponential attenuation) |
 | residual concentrated on edges: `edge_ratio` ≫ 1, dipoles along edges in `panel` | blur, defocus, geometry or distance |
 | constant bias: `mean` ≠ 0 in every quintile | an offset or background |
-| residual magnitude growing with the signal: `variance_trend` > 0, rising rms in `by_prediction`, σ rising in `noise.by_level` | Poisson or signal-dependent noise (`NOISE = "poisson"`) |
+| residual magnitude growing with the signal: `variance_trend` > 0, rising rms in `by_prediction`, σ rising in `noise.by_level` | Poisson or signal-dependent noise (`NOISE = "poisson"` for counts, else an `affine` or `poisson_gaussian` `NOISE` dict) |
+| a few held-out slices with a much larger χ than the rest (`chi_by_slice`) | an effect that differs between slices |
 | `chi_holdout` well above `chi_fit` | the field memorizes noise or stands in for missing physics |
 
 Mind the degeneracies: a global gain on a linear model trades off against the amplitude of the
@@ -167,6 +173,39 @@ that are ties: prefer the simpler model. The padding of a convolution or propaga
 the hypothesis, and prior strengths are relative numbers, e.g. `piecewise_constant(tv=0.03)` is
 three times the default.
 
+## Noise models
+
+`NOISE = "auto"` (or `"gaussian"`) weights every entry by one σ: known, or estimated from the
+data. A single global σ overestimates χ when the noise grows with the signal, and it gives the
+quiet entries too little weight. A model file can then declare a signal-dependent noise model as
+a dict of fixed numbers:
+
+| `NOISE` | σ per entry |
+|---|---|
+| `{"kind": "affine", "a": a, "b": b}` | a + b·\|prediction\| |
+| `{"kind": "poisson_gaussian", "gain": g, "read": r}` | `sqrt(g·max(prediction, 0) + r²)` (shot noise of `g` data units per detected quantum plus a read noise `r`) |
+
+The fit is then the weighted least squares `mean((data − prediction)² / σ²)` with σ taken from
+the data (the prediction is not known yet), it stops at a mean `(residual / σ)²` of 1 per
+fitted entry, and every χ of the evidence uses σ of the final prediction. Read the numbers off
+`noise.by_level` of `scientist-session-inspect` rather than tuning them, and compare the
+evidence's `sigma` with `sigma_data`, the data's own estimate. When the task states the noise
+model of its instrument, `PROTOCOL.md` says so and `NOISE = "auto"` uses it. The benchmark scores
+every model's prediction of the held-out entries with the same data-derived σ, so declaring a
+larger σ lowers the χ you see but not the score.
+
+## Real instrument data
+
+A task built from a recording of a real instrument says so in `PROTOCOL.md`. Nothing was
+planted, and no model is known to explain such data down to the noise: the brief describes the
+experiment, not the physics of the instrument. Whole slices are held out (projections or
+frames), the session allows 12 experiments, and after the investigation the chosen model is
+compared with the methods practitioners publish for such data on two things — how well it
+predicts the held-out slices, and how well its reconstruction agrees with the labels that come
+with the dataset (never shown to the agent). Beating those methods on both is the goal. χ near 1
+may be out of reach; compare models by `chi_holdout`, `chi_by_slice`, the residual structure and
+the figures, and keep a mechanism only when it improves the held-out prediction.
+
 ## Integrity rules
 
 - Work only inside `RUN_DIR`; keep drafts in `RUN_DIR/drafts/`.
@@ -183,7 +222,7 @@ three times the default.
 ## Handing the protocol to your agent
 
 ```text
-You are investigating a nefi.scientist task. Run
+You are investigating a nefi.scientist task. Run (--rounds 12 for a real-instrument task)
   nefi scientist-session-init <TASK_DIR> --out <RUN_DIR> --rounds 6 --agent-model <YOUR NAME>
 then read <RUN_DIR>/PROTOCOL.md completely and follow it with the scientist-session commands it
 lists. Work only inside <RUN_DIR>, never open hidden.* files, write a hypothesis note before each

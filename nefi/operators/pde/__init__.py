@@ -12,12 +12,17 @@ from .adjoint import (
     surface,
 )
 from .heat import (
+    DEPTH_AVERAGES,
+    READOUTS,
+    DepthGrid,
     ExplicitHeatSimulator,
+    FlashPulse,
     GaussianFlash,
     HeatOperator,
     InitialCondition,
     UniformFlash,
     explicit_substeps,
+    graded_spacing,
 )
 from .linear_solvers import conjugate_gradient, jacobi
 from .stencil import (
@@ -26,6 +31,7 @@ from .stencil import (
     ImplicitSystem,
     apply_A,
     apply_diffusion,
+    depth_face_conductance,
     diagonal_A,
     face_coefficients,
     face_conductances,
@@ -34,11 +40,15 @@ from .stencil import (
 
 __all__ = [
     "ASSEMBLY_MODES",
+    "DEPTH_AVERAGES",
     "GRAD_MODES",
+    "READOUTS",
     "SOLVERS",
     "BoundarySpec",
+    "DepthGrid",
     "DiffusionStencil",
     "ExplicitHeatSimulator",
+    "FlashPulse",
     "GaussianFlash",
     "HeatOperator",
     "HeatSolveConfig",
@@ -49,10 +59,12 @@ __all__ = [
     "apply_A",
     "apply_diffusion",
     "conjugate_gradient",
+    "depth_face_conductance",
     "diagonal_A",
     "explicit_substeps",
     "face_coefficients",
     "face_conductances",
+    "graded_spacing",
     "implicit_euler_frames",
     "jacobi",
     "neighbors",

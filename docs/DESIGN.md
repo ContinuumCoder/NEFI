@@ -209,6 +209,14 @@ states, stencil layouts — are allowed. Nuisance parameters (global gain, offse
 modeled by `operators.base.Nuisance` wrappers whose parameters are optimized alongside the field
 (robustness to model mismatch on real data).
 
+An operator may also take keyword-only call arguments for physical quantities a forward model
+estimates as parameters (`HeatOperator(fields, robin_h=..., front_h=..., time_offset=...,
+amplitude=...)`): tensors stay differentiable, an omitted argument falls back to the constructor's
+value, and `forward(fields)` alone keeps working (the `Solver` calls it without keywords). Fields
+are always given on the domain's grid; an operator with an internal discretization of its own
+(the heat solver's graded depth cells) maps them onto it inside `forward`, and `at_resolution`
+keeps that discretization's rule (not its cell count).
+
 ### 3.6 Losses
 ```python
 @dataclass

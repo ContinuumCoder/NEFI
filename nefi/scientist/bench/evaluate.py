@@ -11,6 +11,13 @@ experiment directory holding ``evidence.json`` / ``recon.npz`` / ``model.py``, o
   leaves the absolute scale undetermined; ``"offset"`` = mean removed, for an invisible global
   phase);
 * ``chi_holdout``, ``fit_ok`` (``0.8 <= chi_holdout <= 1.25``), ``structure``, ``accepted``;
+* ``predictive_chi`` (and ``predictive_rmse``): the RMS of ``(data − prediction) / σ`` over the
+  held-out entries with a σ that does not depend on the model (:func:`reference_sigma`: the
+  noise model the task declares, else its known σ, else the runner's estimate from all observed
+  entries), so models, human baselines and noise models compare on one scale; with a hold-out
+  of whole slices (the real tasks: projections, frames) it is the reference-free measure of
+  how well a model predicts data it never saw. ``chi_holdout`` instead uses the model's own
+  noise model;
 * ``mechanism`` ∈ {``recovered``, ``partial``, ``missing``} from the task rubric
   (:func:`check_rubric`): structural checks on the model source, parsed with :mod:`ast` and never
   executed (a convolution, an exponential, a saturating function, ``NOISE = "poisson"``, a
@@ -736,6 +743,7 @@ class _Run:
     recon: Path | None
     outcome: Any = None
     packets: list[tuple[Any, Path | None]] = field(default_factory=list)
+    method: dict[str, Any] | None = None  # method.json of a human baseline
 
 
 def _packet_recon(packet: Any, base: Path | None) -> Path | None:
@@ -781,7 +789,13 @@ def _from_dir(path: Path) -> _Run:
         raise FileNotFoundError(f"{path} holds neither outcome.json nor evidence.json")
     packet = EvidencePacket.load(ev)
     src = (path / "model.py").read_text() if (path / "model.py").is_file() else None
-    return _Run(packet, src, packet.model_id, _packet_recon(packet, path), None, [])
+    method = None
+    if (path / "method.json").is_file():
+        try:
+            method = json.loads((path / "method.json").read_text())
+        except (OSError, ValueError):
+            method = None
+    return _Run(packet, src, packet.model_id, _packet_recon(packet, path), None, [], method)
 
 
 def _normalize(run: Any, source: str | None) -> _Run:
@@ -820,11 +834,64 @@ def _psnr_of(ref: Any, task: Any, mode: str) -> float | None:
     return float(v) if _finite(v) else None
 
 
-def _load_field(path: Path | None) -> np.ndarray | None:
+def _load_recon(path: Path | None) -> dict[str, np.ndarray] | None:
+    """The arrays of a ``recon.npz`` (``None`` when there is none)."""
     if path is None or not Path(path).is_file():
         return None
     with np.load(path, allow_pickle=False) as z:
-        return np.array(z["field"]) if "field" in z.files else None
+        return {k: np.array(z[k]) for k in z.files}
+
+
+def _load_field(path: Path | None) -> np.ndarray | None:
+    rec = _load_recon(path)
+    return None if rec is None else rec.get("field")
+
+
+def reference_sigma(task: Any) -> np.ndarray | float:
+    """The σ of the predictive χ, the same for every model of ``task``: the noise model the task
+    declares (``task.data.noise_model``) evaluated on the data, else the task's known σ, else
+    the runner's estimate from all observed entries (:func:`~nefi.scientist.runner.data_sigma`).
+
+    Example::
+
+        reference_sigma(task)          # 8.74 (counts) for a task without a declared model
+    """
+    from ..evidence import noise_sigma
+    from ..runner import data_sigma
+
+    nm = task.data.noise_model
+    y = task.data.y
+    y = torch.view_as_real(y) if y.is_complex() else y
+    if isinstance(nm, Mapping):
+        return noise_sigma(nm, y.double())
+    if nm == "poisson":
+        v = np.abs(y.double().numpy())
+        return np.sqrt(np.maximum(v, max(1e-6, 1e-3 * float(v.mean()) if v.size else 1e-6)))
+    return float(data_sigma(task)[0])
+
+
+def predictive_chi(
+    recon: Mapping[str, np.ndarray] | None, sigma: np.ndarray | float
+) -> tuple[float | None, float | None]:
+    """``(χ, RMSE)`` of the prediction on the held-out entries of a ``recon.npz``: the RMS of
+    ``(data − prediction) / σ`` and of ``data − prediction`` (``(None, None)`` without a
+    prediction or held-out entries).
+
+    Example::
+
+        chi, rmse = predictive_chi(np.load("experiment/recon.npz"), 8.74)
+    """
+    if recon is None or "prediction" not in recon or "holdout" not in recon:
+        return None, None
+    y, pred = np.asarray(recon["data"], float), np.asarray(recon["prediction"], float)
+    hold = np.asarray(recon["holdout"]).astype(bool)
+    if pred.shape != y.shape or hold.shape != y.shape or not hold.any():
+        return None, None
+    r = (y - pred)[hold]
+    if not np.isfinite(r).all():
+        return None, None
+    s = np.broadcast_to(np.asarray(sigma, dtype=float), y.shape)[hold]
+    return float(np.sqrt(np.mean((r / s) ** 2))), float(np.sqrt(np.mean(r**2)))
 
 
 # =============================================================================================
@@ -873,11 +940,22 @@ def evaluate(
         "model_id": run.model_id,
         "align": mode,
     }
-    x = _load_field(run.recon) if res["ok"] else None
+    recon = _load_recon(run.recon) if res["ok"] else None
+    x = None if recon is None else recon.get("field")
     m = _field_scores(t, x, gt, mode)
     res.update(psnr=m.get("psnr"), ssim=m.get("ssim"), rmse=m.get("rmse"))
     if real:  # the task's own metrics (no pixel truth)
         res.update({k: v for k, v in m.items() if k not in ("psnr", "ssim", "rmse")})
+    sigma_ref = reference_sigma(t)
+    pchi, prmse = predictive_chi(recon, sigma_ref)
+    res.update(
+        predictive_chi=pchi,
+        predictive_rmse=prmse,
+        holdout_kind=t.holdout.kind if t.holdout.active else "none",
+        sigma_ref=float(np.mean(sigma_ref)),
+    )
+    if run.method is not None:
+        res["method"] = run.method
     chi = None if p is None else p.chi_holdout
     res.update(
         chi_holdout=chi,
@@ -906,7 +984,7 @@ def evaluate(
     res["oracle_gap"] = orc - res["psnr"] if (_finite(res["psnr"]) and orc is not None) else None
     res.update(_costs(run))
     if rounds_detail and run.outcome is not None:
-        res["rounds_detail"] = _rounds(run, t, gt, mode)
+        res["rounds_detail"] = _rounds(run, t, gt, mode, sigma_ref)
     return _jsonable(res)
 
 
@@ -951,11 +1029,14 @@ def _costs(run: _Run) -> dict[str, Any]:
     }
 
 
-def _rounds(run: _Run, task: Any, gt: Any, mode: str) -> list[dict[str, Any]]:
+def _rounds(
+    run: _Run, task: Any, gt: Any, mode: str, sigma_ref: np.ndarray | float
+) -> list[dict[str, Any]]:
     real = is_real_task(task.hidden.rubric)
     out = []
     for i, (p, rec) in enumerate(run.packets, start=1):
-        x = _load_field(rec) if p.ok else None
+        recon = _load_recon(rec) if p.ok else None
+        x = None if recon is None else recon.get("field")
         sc = _field_scores(task, x, gt, mode)
         entry = {
             "round": i,
@@ -963,6 +1044,7 @@ def _rounds(run: _Run, task: Any, gt: Any, mode: str) -> list[dict[str, Any]]:
             "ok": bool(p.ok),
             "score": p.score if p.ok else None,
             "chi_holdout": p.chi_holdout,
+            "predictive_chi": predictive_chi(recon, sigma_ref)[0],
             "accepted": bool(p.accepted),
             "psnr": sc.get("psnr"),
         }
@@ -1014,8 +1096,10 @@ __all__ = [
     "field_metrics",
     "is_real_task",
     "name_matches",
+    "predictive_chi",
     "pvc_defect_metrics",
     "real_task_metrics",
+    "reference_sigma",
     "register_real_metric",
     "rubric_summary",
     "source_facts",

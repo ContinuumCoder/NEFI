@@ -44,7 +44,13 @@ from ...metrics.segmentation import (
     edge_f1,
     iou_below,
 )
-from ...operators.pde import ExplicitHeatSimulator, GaussianFlash, HeatOperator, UniformFlash
+from ...operators.pde import (
+    ExplicitHeatSimulator,
+    FlashPulse,
+    GaussianFlash,
+    HeatOperator,
+    UniformFlash,
+)
 from ...problem import InverseProblem
 from ...registry import register
 from ...solve.curriculum import Curriculum, OptimConfig, Stage
@@ -95,7 +101,7 @@ class ThermalTomographyConfig:
     jacobi_iters: int = 50
     cg_tol: float = 1e-6
     cg_max_iter: int = 200
-    implicit_substeps: int = 1
+    implicit_substeps: int | tuple[int, ...] = 1  # per frame interval: an int or one per interval
     face_mode: str = "harmonic"
     grad_mode: str = "adjoint"
     adjoint_assembly: str = "fused"
@@ -108,12 +114,25 @@ class ThermalTomographyConfig:
     bc_lateral: str = "periodic"  # periodic | neumann
     bc_back: str = "neumann"  # neumann (adiabatic, synthetic) | robin (PVC)
     robin_h: float = 0.0
+    front_h: float = 0.0  # front-face Robin coefficient (0: adiabatic, the paper's setting)
     # --- initial condition (App. A.5; amplitude / widths are not given in the paper) ---
-    initial: str = "gaussian"  # gaussian (synthetic) | flash (PVC near-uniform)
+    initial: str = "gaussian"  # gaussian (synthetic) | flash (PVC near-uniform) | pulse
     flash_amplitude: float = 100.0
     flash_width_xy: float = 2.5
     flash_width_z: float = 0.2  # 0.1 triples the implicit-vs-explicit model error (see docs)
     flash_center: tuple[float, ...] | None = None
+    # initial="pulse" (FlashPulse): energy ∫T dz (None: the heat of the Gaussian layer above),
+    # time from the flash's start to frame 0 (None: the instantaneous layer of width flash_width_z),
+    # length of the flash, diffusivity under the face (None: alpha_init)
+    flash_energy: float | None = None
+    flash_time_offset: float | None = None
+    flash_duration: float = 0.0
+    flash_alpha: float | None = None
+    # --- solver depth cells and read-out (recorded data; off by default) ---
+    depth_grading: float | None = None  # front solver cell (unitless); cells grow to the back
+    depth_cells: int | None = None  # solver depth cells with depth_grading (default: grid[-1])
+    depth_average: str = "arithmetic"  # field → straddling solver cells
+    readout: str = "cell"  # cell (front cells, the paper) | surface (front-face temperature)
     # --- scenes (App. E.1) ---
     scene: str = "homogeneous"  # homogeneous | layered
     alpha_base_range: tuple[float, float] = (0.1, 0.2)
@@ -274,7 +293,9 @@ class ThermalTomography(Instance):
         return Domain(tuple(c.grid), tuple((0.0, float(L)) for L in c.extent), axes)
 
     def initial_condition(self):
-        """Post-flash temperature (App. A.5): Gaussian (synthetic) or near-uniform flash (PVC)."""
+        """Post-flash temperature (App. A.5): Gaussian (synthetic), near-uniform flash (PVC) or a
+        flash of finite length timed relative to the first frame (``"pulse"``,
+        :class:`~nefi.operators.pde.FlashPulse`)."""
         c = self.cfg
         if c.initial in ("gaussian", "gaussian_flash"):
             return GaussianFlash(
@@ -286,7 +307,17 @@ class ThermalTomography(Instance):
             )
         if c.initial in ("flash", "uniform", "uniform_flash"):
             return UniformFlash(c.flash_amplitude, c.flash_width_z)
-        raise ConfigError(f"unknown initial condition {c.initial!r}; use 'gaussian' or 'flash'")
+        if c.initial in ("pulse", "flash_pulse"):
+            energy = c.flash_energy
+            if energy is None:  # the heat of the Gaussian layer A exp(-z²/2w²)
+                energy = c.flash_amplitude * c.flash_width_z * math.sqrt(math.pi / 2.0)
+            if c.flash_time_offset is None:
+                return FlashPulse(energy, width_z=c.flash_width_z)
+            alpha = c.alpha_init if c.flash_alpha is None else c.flash_alpha
+            return FlashPulse(energy, c.flash_time_offset, c.flash_duration, alpha)
+        raise ConfigError(
+            f"unknown initial condition {c.initial!r}; use 'gaussian', 'flash' or 'pulse'"
+        )
 
     def boundary_conditions(self) -> tuple[str, ...]:
         c = self.cfg
@@ -321,6 +352,11 @@ class ThermalTomography(Instance):
             compile=c.compile_solver,
             compile_mode=c.compile_mode,
             stencil_backend=c.stencil_backend,
+            front_h=c.front_h,
+            depth_grading=c.depth_grading,
+            depth_cells=c.depth_cells,
+            depth_average=c.depth_average,
+            readout=c.readout,
         )
         kw.update(overrides)
         return HeatOperator(domain or self.domain(), **kw)
@@ -339,6 +375,7 @@ class ThermalTomography(Instance):
             face_mode=c.sim_face_mode,
             min_substeps=c.sim_min_substeps,
             substep_safety=c.sim_substep_safety,
+            front_h=c.front_h,
         )
 
     def scene_generator(self) -> ThermalScenes:

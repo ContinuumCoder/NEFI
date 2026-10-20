@@ -223,17 +223,25 @@ Implicit-Euler time stepping and its discrete adjoint (NeFTY §4.3, App. D.3).
 
 Static description of an implicit-Euler heat solve (hashable, no tensors).
 
+  - `depth_mean` (property) — Mean depth cell thickness ``h̄`` (``Δz`` on a uniform grid).
   - `ndim` (property)
-  - `stencil(self, alpha: torch.Tensor) -> DiffusionStencil`
+  - `stencil(self, alpha: torch.Tensor, robin_h: float | torch.Tensor | None = None, front_h: float | torch.Tensor | None = None) -> DiffusionStencil` — The stencil of ``L(α)``; ``robin_h`` / ``front_h`` override the coefficients of ``bc`` (tensors stay differentiable).
+  - `step(self, n: int) -> float` — Size of implicit step ``n`` (``1..n_steps``).
 
 ### `class ImplicitEulerAdjoint(*args, **kwargs)`
 
 Discrete adjoint of the implicit-Euler heat solve (NeFTY Eq. 10–11, App. D.3 Eq. 25–27).
 
   - `backward(ctx, grad_frames: torch.Tensor)`
-  - `forward(ctx, alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig) -> torch.Tensor`
+  - `forward(ctx, alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig, robin_h: torch.Tensor | None = None, front_h: torch.Tensor | None = None) -> torch.Tensor`
 
-### `def implicit_euler_frames(alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig, grad_mode: str = 'adjoint') -> torch.Tensor`
+### `class StepSystems(stencil: DiffusionStencil | None, cfg: HeatSolveConfig, first: ImplicitSystem | None = None)`
+
+The implicit systems ``A = I − Δt_n L(α)`` of a rollout with steps of different sizes (``cfg.step_dt``): one :class:`ImplicitSystem` per distinct size, built lazily from one stencil. ``systems(n)`` is the system of step ``n``; with equal steps it always returns ``first``.
+
+  - `mass` (property)
+
+### `def implicit_euler_frames(alpha: torch.Tensor, T0: torch.Tensor, cfg: HeatSolveConfig, grad_mode: str = 'adjoint', robin_h: float | torch.Tensor | None = None, front_h: float | torch...`
 
 Observed surface frames of the implicit-Euler heat solve with the chosen gradient mode.
 
@@ -253,30 +261,53 @@ Observed front surface: the first slice along the last (through-thickness) axis.
 
 Differentiable 3-D heat conduction: implicit-Euler forward model and an explicit data simulator.
 
+### `class DepthGrid(growth: float | None = None, knots: tuple[float, ...] | None = None, cells_per_domain_cell: float = 1.0)`
+
+Non-uniform depth cells of :class:`HeatOperator`, defined independently of the resolution.
+
+  - `cells(self, nz: int) -> int` — Number of solver cells for a domain with ``nz`` depth cells.
+  - `faces(self, nz: int, lo: float = 0.0, hi: float = 1.0) -> tuple[float, ...]` — The ``cells(nz) + 1`` solver faces on ``[lo, hi]``.
+  - `from_spacing(thicknesses: Sequence[float], domain_cells: int | None = None) -> DepthGrid` — The cells ``thicknesses`` (front to back) as a stretching (for a domain with ``domain_cells`` depth cells, default ``len(thicknesses)``).
+  - `geometric(first: float, cells: int, length: float = 1.0, domain_cells: int | None = None) -> DepthGrid` — ``cells`` cells over ``length`` growing geometrically from ``first`` at the front face (for a domain with ``domain_cells`` depth cells, default ``cells``).
+  - `spacing(self, nz: int, lo: float = 0.0, hi: float = 1.0) -> tuple[float, ...]` — The solver cell thicknesses (front to back).
+
 ### `class ExplicitHeatSimulator(domain: Domain, dt: float = 0.05, n_steps: int = 100, obs_frames: Sequence[int] | int | None = None, initial=None, bc: BoundarySpec | str | Sequence[str] | ...`
 
 Independent explicit (forward-Euler, substepped, float64) heat simulator — data only.
 
   - `at_resolution(self, shape: Sequence[int]) -> ExplicitHeatSimulator`
-  - `divergence(self, T: torch.Tensor, faces: list[torch.Tensor]) -> torch.Tensor` — ``∇·(α∇T)`` by flux differences with ghost cells (plus the Robin sink).
+  - `divergence(self, T: torch.Tensor, faces: list[torch.Tensor]) -> torch.Tensor` — ``∇·(α∇T)`` by flux differences with ghost cells (plus the Robin sinks).
   - `extra_repr(self) -> str`
   - `forward(self, fields: Fields) -> torch.Tensor`
   - `n_substeps(self, alpha: torch.Tensor) -> int`
+
+### `class FlashPulse(energy=1.0, time_offset=None, duration=0.0, alpha=None, width_z=None)`
+
+A front-face flash of finite length, as seen at frame 0 (the first observed frame).
+
+  - `is_static` (property) — Frame 0 is fixed (plain numbers, the diffusivity given or not needed): the operator computes it once.
+  - `layer(self, edges, alpha=None, time_offset=None) -> torch.Tensor` — Cell averages of frame 0 on the depth cells with faces ``edges`` (depths below the front face; float64): shape ``(n,)``, or ``(*lateral, n)`` for in-plane tensors.
+  - `surface_ratio(self, h0: float, times: torch.Tensor, alpha=None, time_offset=None)` — Front-face value / first-cell average (cell thickness ``h0``) of the homogeneous half-space solution at ``times`` after frame 0 (the flash evolved further: ages ``τ + t``); ``(n_obs, *lateral)``.
+  - `to_dict(self) -> dict`
 
 ### `class GaussianFlash(amplitude: float = 100.0, width_xy: float = 2.5, width_z: float = 0.2, center: Sequence[float] | None = None, periodic: bool = True, cell_average: bool = True)`
 
 Gaussian post-flash profile of the synthetic benchmark (NeFTY App. A.5)::
 
+  - `surface_ratio(self, h0: float, times: torch.Tensor, alpha) -> torch.Tensor` — Front-face value / first-cell average of the depth profile at ``times`` after frame 0 in a homogeneous half-space of diffusivity ``alpha`` (the layer stays Gaussian with ``w_t² = w_z² + 2 α t``).
   - `to_dict(self) -> dict`
 
 ### `class HeatOperator(domain: Domain, dt: float = 0.05, n_steps: int = 100, obs_frames: Sequence[int] | int | None = None, initial=None, bc: BoundarySpec | str | Sequence[str] | ...`
 
 NeFTY hard-constrained forward model: diffusivity → observed front-surface frames.
 
-  - `at_resolution(self, shape: Sequence[int]) -> HeatOperator` — Same physics (``Δt``, ``N_t``, frames, BCs, solver) on grid ``shape`` of the same slab; spacing and the initial condition are rebuilt (a learnable IC module is shared).
+  - `at_resolution(self, shape: Sequence[int]) -> HeatOperator` — Same physics (``Δt``, ``N_t``, frames, BCs, solver, depth stretching) on grid ``shape`` of the same slab; spacing, the solver's depth cells and the initial condition are rebuilt (a learnable IC module and tensor coefficients are shared).
   - `extra_repr(self) -> str`
-  - `forward(self, fields: Fields) -> torch.Tensor`
-  - `simulate(self, alpha: torch.Tensor, T0: torch.Tensor | None = None, return_states: bool = False, residuals: bool = False) -> dict[str, torch.Tensor | list[float] | N...` — Diagnostic forward solve (no gradients).
+  - `forward(self, fields: Fields, *, robin_h: float | torch.Tensor | None = None, front_h: float | torch.Tensor | None = None, time_offset: float | torch.Tensor | None ...`
+  - `initial_state(self, like: torch.Tensor | None = None, *, alpha: torch.Tensor | None = None, time_offset=None) -> torch.Tensor` — ``T^0`` on the solver grid (cast to ``like``'s dtype / device).
+  - `simulate(self, alpha: torch.Tensor, T0: torch.Tensor | None = None, return_states: bool = False, residuals: bool = False, **call) -> dict[str, torch.Tensor | list[fl...` — Diagnostic forward solve (no gradients).
+  - `solver_alpha(self, alpha: torch.Tensor) -> torch.Tensor` — The diffusivity on the solver's cells: ``alpha`` itself on a uniform depth grid, else the overlap average (``depth_average``) of the domain cells over every solver cell.
+  - `surface_ratio(self, a_s: torch.Tensor, time_offset=None) -> torch.Tensor` — The read-out factors ``(n_obs, *lateral)`` of ``readout="surface"`` for the solver diffusivity ``a_s`` (front-face value / front-cell average of the homogeneous half-space solution at every frame).
 
 ### `class InitialCondition()`
 
@@ -288,11 +319,16 @@ Callable ``(domain, shape=None) -> T0`` evaluated at cell centres (ambient-shift
 
 Near-uniform front-face flash of the real-PVC setting (NeFTY App. A.5 / H.2)::
 
+  - `surface_ratio(self, h0: float, times: torch.Tensor, alpha) -> torch.Tensor` — See :meth:`GaussianFlash.surface_ratio`.
   - `to_dict(self) -> dict`
 
 ### `def explicit_substeps(dt: float, spacing: Sequence[float], alpha_max: float, min_substeps: int = 10, safety: float = 2.0) -> int`
 
 Substeps per frame, NeFTY App. E.1: ``N_sub = max(10, ⌈Δt/Δt_stable × 2⌉)`` with ``Δt_stable = Δx_min² / (2 D α_max)`` (``D`` the spatial dimension).
+
+### `def graded_spacing(n: int, length: float = 1.0, *, first: float | None = None, ratio: float | None = None) -> tuple[float, ...]`
+
+Thicknesses of ``n`` depth cells over ``length`` that grow geometrically from the front face: give the first cell (``first``, same units as ``length``) or the ratio of consecutive cells (``ratio``; 1 is uniform). The thicknesses sum to ``length``.
 
 ## `nefi.operators.pde.linear_solvers`
 
@@ -310,21 +346,23 @@ Unrolled (damped) Jacobi iteration, NeFTY Eq. (24).
 
 Finite-volume diffusion stencil ``L(α)`` with harmonic-mean face coefficients.
 
-### `class BoundarySpec(kinds: tuple[str, ...], robin_h: float = 0.0)`
+### `class BoundarySpec(kinds: tuple[str, ...], robin_h: float = 0.0, front_h: float = 0.0)`
 
 Per-axis boundary conditions of the diffusion operator (NeFTY App. A.5 / D.2).
 
+  - `has_front` (property) — Whether the front face ``z = 0`` has a (static) Robin sink.
   - `has_robin` (property)
   - `ndim` (property)
-  - `parse(bc: BoundarySpec | str | Sequence[str] | None, ndim: int, robin_h: float | None = None) -> BoundarySpec` — Normalize a boundary-condition spec.
+  - `parse(bc: BoundarySpec | str | Sequence[str] | None, ndim: int, robin_h: float | None = None, front_h: float | None = None) -> BoundarySpec` — Normalize a boundary-condition spec.
   - `periodic(self, axis: int) -> bool`
 
-### `class DiffusionStencil(alpha: torch.Tensor, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, face_mode: str = 'harmonic', robin_h: float | None = No...`
+### `class DiffusionStencil(alpha: torch.Tensor, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, face_mode: str = 'harmonic', robin_h: float | torch.Ten...`
 
 Precomputed 2·ndim+1-point stencil of ``L(α)`` (NeFTY Eq. 7 / App. D.2).
 
   - `apply(self, T: torch.Tensor) -> torch.Tensor` — ``L(α) T`` for ``T`` of shape ``(*batch, *grid)``.
-  - `bilinear(self, mu: torch.Tensor, T: torch.Tensor) -> torch.Tensor` — ``μᵀ L(α) T`` via the symmetric face form ``-Σ_faces a (Δμ)(ΔT) - Σ β μ T``.
+  - `bilinear(self, mu: torch.Tensor, T: torch.Tensor) -> torch.Tensor` — ``μᵀ L(α) T`` via the symmetric face form ``-Σ_faces a (Δν)(ΔT) - Σ β_K ν T`` with ``ν = M⁻¹ μ`` and ``β_K = M β`` (``ν = μ``, ``β_K = β`` on a uniform grid).
+  - `depth_mean` (property) — Mean depth cell thickness ``h̄`` (``Δz`` on a uniform grid): the Robin sinks of the symmetric form are ``h / h̄``.
   - `layout` (property) — The :class:`FlatLayout` of this stencil's grid (on its device).
   - `system(self, dt: float) -> ImplicitSystem` — The implicit-Euler matrix ``A = I - Δt L(α)`` (NeFTY Eq. 8 / 23).
 
@@ -352,6 +390,8 @@ Flat padded layout of a grid in which all ``2·ndim`` neighbours are contiguous 
   - `jacobi_sweep_weights(self) -> list[torch.Tensor]` — ``W_j = -R_j / D`` so that one Jacobi sweep is ``x ← b/D + Σ_j W_j ⊙ shift_j(x)``.
   - `jacobi_sweeps(self, b: torch.Tensor, x: torch.Tensor, iters: int) -> torch.Tensor` — ``iters`` fused Jacobi sweeps ``x ← D⁻¹b + Σ_j W_j ⊙ shift_j(x)`` (NeFTY Eq. 24).
   - `layout` (property)
+  - `line_inverse(self) -> torch.Tensor` — Dense inverses of the depth blocks ``B`` of ``A`` (the diagonal and the two depth neighbours of every lateral position), shape ``(P, nz, nz)`` with ``P`` the number of lateral positions.
+  - `line_sweeps(self, b: torch.Tensor, x: torch.Tensor, iters: int) -> torch.Tensor` — ``iters`` block-Jacobi iterations with an exact solve along every depth line, ``x ← B⁻¹ (b − R_lat x)`` (``B``: the depth blocks of :meth:`line_inverse`, ``R_lat``: the lateral off-diagonals).
   - `spectral_bound(self) -> torch.Tensor` — Gershgorin bound ``ρ = max_i Σ_j W_j[i] < 1`` for the spectral radius of the Jacobi map (0-dim tensor, no gradient; the eigenvalues of ``D⁻¹R`` are real since ``A`` is symmetric).
 
 ### `def apply_A(T: torch.Tensor, alpha: torch.Tensor, dt: float, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, face_mode: str = 'harmonic'...`
@@ -366,6 +406,14 @@ Flat padded layout of a grid in which all ``2·ndim`` neighbours are contiguous 
 
 Chebyshev semi-iteration weights ``ω_2 … ω_K`` for a Jacobi map of spectral radius ≤ ``rho``.
 
+### `def check_depth_spacing(depth_spacing: Sequence[float] | None, n_cells: int | None = None, bc: BoundarySpec | None = None) -> tuple[float, ...] | None`
+
+Validate per-cell depth thicknesses (positive, one per cell of the last axis, which must not be periodic); returns them as a tuple of floats (``None`` passes through).
+
+### `def depth_face_conductance(alpha: torch.Tensor, thickness: torch.Tensor, mode: str = 'harmonic') -> torch.Tensor`
+
+Conductance ``G_{k+1/2}`` (per unit face area) between depth cells ``k`` and ``k+1`` of unequal thicknesses along the last axis.
+
 ### `def diagonal_A(alpha: torch.Tensor, dt: float, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, face_mode: str = 'harmonic', robin_h: float ...`
 
 Diagonal ``D`` of ``A(α)`` (the Jacobi preconditioner, NeFTY Eq. 24).
@@ -374,9 +422,9 @@ Diagonal ``D`` of ``A(α)`` (the Jacobi preconditioner, NeFTY Eq. 24).
 
 Face-centred diffusivity ``ᾱ_{i+1/2}`` between cell ``i`` and ``i+1`` along ``axis``.
 
-### `def face_conductances(alpha: torch.Tensor, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, mode: str = 'harmonic') -> list[torch.Tensor]`
+### `def face_conductances(alpha: torch.Tensor, spacing: Sequence[float], bc: BoundarySpec | str | Sequence[str] | None = None, mode: str = 'harmonic', depth_spacing: Sequence[float] ...`
 
-Per-axis face conductances ``a_{i+1/2} = ᾱ_{i+1/2} / Δ_d²`` (App. D.2 notation ``a_pq``).
+Per-axis face conductances ``a_{i+1/2}`` of the symmetric form of ``L``.
 
 ### `def flat_layout(grid: Sequence[int], device: torch.device | str | None = None) -> FlatLayout`
 

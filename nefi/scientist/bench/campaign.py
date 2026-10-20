@@ -2,14 +2,22 @@
 
 Conditions (``nefi.scientist`` design §9):
 
-=================  =======================================================================
-``literal``        the brief-only model file, no agent (:func:`~.baselines.literal_source`)
-``oracle``         the true physics, no agent (:func:`~.baselines.oracle_source`)
-``scientist``      the agent with ``max_rounds`` experiments (default 6)
-``one_shot``       the agent with one experiment
-``no_images``      as ``scientist``, figures are not shown to the agent
-``misfit_only``    as ``scientist``, evidence without hold-out, residual structure or score
-=================  =======================================================================
+==================  ======================================================================
+``literal``         the brief-only model file, no agent (:func:`~.baselines.literal_source`)
+``oracle``          the true physics, no agent (:func:`~.baselines.oracle_source`); for a
+                    real-instrument task its hand-built reference model, labelled
+                    ``reference`` in the reports
+``fbp``,            real CT tasks: published methods with the nominal geometry
+``tikhonov``,       (:mod:`.human`)
+``tv_nominal``
+``nefty_app_h``,    real thermography: the NeFTY App. H model as published and the classical
+``ppt``, ``tsr``    thermography methods (:mod:`.human`)
+``scientist``       the agent with ``max_rounds`` experiments (default 6; 12 on real tasks)
+``real_scientist``  the agent with 12 experiments
+``one_shot``        the agent with one experiment
+``no_images``       as ``scientist``, figures are not shown to the agent
+``misfit_only``     as ``scientist``, evidence without hold-out, residual structure or score
+==================  ======================================================================
 
 Two ways to drive the agent conditions:
 
@@ -19,8 +27,10 @@ Two ways to drive the agent conditions:
   drives the ``nefi scientist-session-*`` commands, and :func:`collect` evaluates the finished
   ones (``outcome.json``) afterwards.
 
-``literal`` and ``oracle`` never need an agent: :func:`run_campaign` and :func:`collect` run them
-through :func:`~.baselines.run_fixed_model` whenever their result is missing.
+The fixed conditions never need an agent: :func:`run_campaign` and :func:`collect` run them
+(:func:`~.baselines.run_fixed_model`, :func:`~.human.run_human_baseline`) whenever their result
+is missing; a human baseline runs only on the tasks it applies to
+(:func:`~.human.human_baselines_for`).
 
 Directory layout (agent-facing directories use the task's neutral public name, so neither a
 path nor ``PROTOCOL.md`` reveals the hidden mechanism)::
@@ -66,23 +76,53 @@ from typing import Any
 from ...bench.report import format_mean_ci, markdown_table, mean_ci
 from ...errors import ConfigError
 from .evaluate import evaluate, write_result
+from .human import HUMAN_BASELINES, human_baselines_for
 from .tasks import PUBLIC_NAMES, REAL_TASK_NAMES, TASK_NAMES, make_task
 
 log = logging.getLogger("nefi.scientist.bench")
 
+#: the published methods of the real-instrument tasks (:mod:`.human`), fixed conditions
+HUMAN_CONDITIONS: tuple[str, ...] = tuple(HUMAN_BASELINES)
+#: every condition, in report order
 CONDITIONS: tuple[str, ...] = (
     "literal",
+    *HUMAN_CONDITIONS,
+    "oracle",
+    "scientist",
+    "real_scientist",
+    "one_shot",
+    "no_images",
+    "misfit_only",
+)
+#: the literal and oracle model files (the references of ``psnr_gain`` / ``oracle_gap``)
+REFERENCE_CONDITIONS: tuple[str, ...] = ("literal", "oracle")
+#: conditions without an agent
+FIXED_CONDITIONS: tuple[str, ...] = ("literal", *HUMAN_CONDITIONS, "oracle")
+AGENT_CONDITIONS: tuple[str, ...] = (
+    "scientist",
+    "real_scientist",
+    "one_shot",
+    "no_images",
+    "misfit_only",
+)
+#: conditions of a grid when none are given (human baselines only where they apply)
+DEFAULT_CONDITIONS: tuple[str, ...] = (
+    "literal",
+    *HUMAN_CONDITIONS,
     "oracle",
     "scientist",
     "one_shot",
     "no_images",
     "misfit_only",
 )
-FIXED_CONDITIONS: tuple[str, ...] = ("literal", "oracle")
-AGENT_CONDITIONS: tuple[str, ...] = ("scientist", "one_shot", "no_images", "misfit_only")
 DEFAULT_MODELS: tuple[str, ...] = ("claude-opus-5-5", "claude-sonnet-5-5")
 DEFAULT_SEEDS = 3
 DEFAULT_MAX_ROUNDS = 6
+#: experiments of the multi-round agent conditions on a real-instrument task (and of
+#: ``real_scientist`` everywhere)
+REAL_MAX_ROUNDS = 12
+#: how the reports name a condition of a real-instrument task
+REAL_LABELS: dict[str, str] = {"oracle": "reference"}
 RESULT_FILE = "result.json"
 ERROR_FILE = "error.json"
 RESULTS_CSV = "results.csv"
@@ -110,6 +150,9 @@ COLUMNS: tuple[str, ...] = (
     "psnr_literal",
     "psnr_oracle",
     "chi_holdout",
+    "predictive_chi",
+    "predictive_rmse",
+    "holdout_kind",
     "chi_fit",
     "structure",
     "score",
@@ -183,30 +226,68 @@ _TEXT_COLS = {
     "run_dir",
     "error",
     "mechanisms_present",
+    "holdout_kind",
 }
 
 
 # =============================================================================================
 # conditions and runs
 # =============================================================================================
-def condition_settings(condition: str, max_rounds: int = DEFAULT_MAX_ROUNDS) -> dict[str, Any]:
+def is_real(task: str) -> bool:
+    """True for the name of a real-instrument task (:data:`~.tasks.REAL_TASK_NAMES`)."""
+    return str(task) in REAL_TASK_NAMES
+
+
+def condition_settings(
+    condition: str,
+    max_rounds: int | None = None,
+    *,
+    real: bool = False,
+    real_max_rounds: int | None = None,
+) -> dict[str, Any]:
     """Session settings of an agent condition: rounds, evidence mode, images and flags.
+
+    Rounds: ``one_shot`` 1, ``real_scientist`` :data:`REAL_MAX_ROUNDS` (12); the other
+    conditions ``max_rounds`` (default :data:`DEFAULT_MAX_ROUNDS`, 6) on a simulated task and
+    ``real_max_rounds`` (default 12) on a real-instrument task (``real=True``).
 
     Example::
 
         condition_settings("misfit_only")   # {'max_rounds': 6, 'evidence': 'misfit_only', ...}
+        condition_settings("scientist", real=True)["max_rounds"]     # 12
     """
     if condition not in AGENT_CONDITIONS:
         raise ConfigError(
             f"{condition!r} is not an agent condition; agent conditions: {AGENT_CONDITIONS}"
         )
-    rounds = 1 if condition == "one_shot" else int(max_rounds)
+    if condition == "one_shot":
+        rounds = 1
+    elif condition == "real_scientist":
+        rounds = REAL_MAX_ROUNDS
+    elif real:
+        rounds = int(REAL_MAX_ROUNDS if real_max_rounds is None else real_max_rounds)
+    else:
+        rounds = int(DEFAULT_MAX_ROUNDS if max_rounds is None else max_rounds)
     return {
         "max_rounds": rounds,
         "evidence": "misfit_only" if condition == "misfit_only" else "full",
         "images": condition != "no_images",
         "flags": [condition] if condition in ("no_images", "misfit_only") else [],
     }
+
+
+def applies(condition: str, task: str) -> bool:
+    """Whether ``condition`` runs on benchmark task ``task`` (a human baseline only on the tasks
+    of its family; every other condition everywhere)."""
+    if condition in HUMAN_CONDITIONS:
+        return condition in human_baselines_for(task)
+    return True
+
+
+def fixed_conditions_for(task: str) -> tuple[str, ...]:
+    """The conditions without an agent that :func:`collect` runs for ``task``: literal, the
+    human baselines that apply, and the oracle (the reference model of a real task)."""
+    return tuple(c for c in FIXED_CONDITIONS if applies(c, task))
 
 
 def _slug(text: str) -> str:
@@ -293,10 +374,12 @@ def grid(
 ) -> list[RunSpec]:
     """All runs of a campaign in a fixed order (task, seed, condition, model).
 
-    Fixed conditions run once per task and seed; agent conditions once per model.
+    Fixed conditions run once per task and seed; agent conditions once per model. A human
+    baseline is skipped on the tasks it does not apply to (:func:`applies`); without
+    ``conditions`` the grid is :data:`DEFAULT_CONDITIONS`.
     """
     tasks_ = _as_list(tasks, TASK_NAMES)
-    conds = _as_list(conditions, CONDITIONS)
+    conds = _as_list(conditions, DEFAULT_CONDITIONS)
     unknown = [c for c in conds if c not in CONDITIONS]
     if unknown:
         raise ConfigError(f"unknown conditions {unknown}; conditions: {CONDITIONS}")
@@ -311,6 +394,8 @@ def grid(
     for task in tasks_:
         for seed in _seed_list(seeds):
             for cond in conds:
+                if not applies(cond, task):
+                    continue
                 if cond in FIXED_CONDITIONS:
                     runs.append(RunSpec(task, cond, seed, None, "fixed"))
                 else:
@@ -399,19 +484,28 @@ def _load_hidden(out: Path, task: str, seed: int, size: str):
 
 def _run_fixed(spec: RunSpec, out: Path, size: str, budget: Any, device: str) -> dict[str, Any]:
     from .baselines import literal_source, oracle_source, run_fixed_model
+    from .human import human_source, run_human_baseline
 
     task = _load_hidden(out, spec.task, spec.seed, size)
-    source = literal_source(task) if spec.condition == "literal" else oracle_source(task)
     run_dir = out / spec.rel_dir()
-    run_fixed_model(
-        hidden_dir(out, spec.task, spec.seed),
-        source,
-        run_dir,
-        budget=budget,
-        seed=spec.seed,
-        model_id=spec.condition,
-        device=device,
-    )
+    source: str | None
+    if spec.condition in HUMAN_CONDITIONS:
+        if not applies(spec.condition, spec.task):
+            raise ConfigError(f"{spec.condition!r} does not apply to task {spec.task!r}")
+        kind = HUMAN_BASELINES[spec.condition].kind
+        source = human_source(spec.condition, task) if kind == "model" else None
+        run_human_baseline(spec.condition, task, run_dir, spec.seed, budget=budget, device=device)
+    else:
+        source = literal_source(task) if spec.condition == "literal" else oracle_source(task)
+        run_fixed_model(
+            hidden_dir(out, spec.task, spec.seed),
+            source,
+            run_dir,
+            budget=budget,
+            seed=spec.seed,
+            model_id=spec.condition,
+            device=device,
+        )
     res = evaluate(task, run_dir / "experiment", source=source)
     res.update(_identity(spec, size, agent_model="", backend=None))
     res["driver"] = "fixed"
@@ -430,11 +524,12 @@ def _run_api(
     spec: RunSpec,
     out: Path,
     size: str,
-    max_rounds: int,
+    max_rounds: int | None,
     mock: Any,
     budget: Any,
     device: str,
     effort: str | None,
+    real_max_rounds: int | None = None,
 ) -> dict[str, Any]:
     from ..loop import Scientist, ScientistConfig
 
@@ -446,7 +541,12 @@ def _run_api(
             k += 1
         run_dir.rename(run_dir.with_name(f"{run_dir.name}.incomplete{k}"))
     if not (run_dir / OUTCOME_FILE).is_file():
-        cond = condition_settings(spec.condition, max_rounds)
+        cond = condition_settings(
+            spec.condition,
+            max_rounds,
+            real=is_real(spec.task),
+            real_max_rounds=real_max_rounds,
+        )
         cfg = ScientistConfig(
             model=spec.model or "",
             max_rounds=cond["max_rounds"],
@@ -476,7 +576,7 @@ def run_campaign(
     seeds: Any = DEFAULT_SEEDS,
     out: str | Path = "runs/scientist_bench",
     shard: str | None = None,
-    max_rounds: int = DEFAULT_MAX_ROUNDS,
+    max_rounds: int | None = DEFAULT_MAX_ROUNDS,
     mock: Any = None,
     size: str = "default",
     *,
@@ -484,18 +584,19 @@ def run_campaign(
     device: str = "auto",
     effort: str | None = None,
     write_report: bool = True,
+    real_max_rounds: int | None = REAL_MAX_ROUNDS,
 ) -> Path:
     """Run (this shard of) the benchmark grid and rebuild ``results.csv`` / ``report.md``.
 
     Args:
         tasks: benchmark tasks (default: all eight, :data:`~.tasks.TASK_NAMES`).
-        conditions: conditions (default: all, :data:`CONDITIONS`).
+        conditions: conditions (default :data:`DEFAULT_CONDITIONS`).
         models: language models of the agent conditions (default :data:`DEFAULT_MODELS`).
         seeds: number of seeds (``3`` → 0, 1, 2) or explicit seeds.
         out: campaign directory (shared by all shards).
         shard: ``"i/n"``: run every n-th run of the grid starting at index i.
-        max_rounds: experiments of the ``scientist``, ``no_images`` and ``misfit_only`` runs
-            (``one_shot`` always has one).
+        max_rounds: experiments of the ``scientist``, ``no_images`` and ``misfit_only`` runs on
+            a simulated task (``one_shot`` always has one, ``real_scientist`` 12).
         mock: ``True`` (default mock script) or a mock-script path: replace every language model
             with :class:`~nefi.scientist.llm.MockBackend` (tests, CI; no network).
         size: task size (``"default"`` or ``"tiny"``).
@@ -503,6 +604,7 @@ def run_campaign(
         device: device of the inversions.
         effort: effort level of the language models.
         write_report: rebuild ``results.csv``, ``report.md`` and the figures at the end.
+        real_max_rounds: experiments of those runs on a real-instrument task (default 12).
 
     Returns:
         The campaign directory.
@@ -515,7 +617,13 @@ def run_campaign(
     runs = grid(tasks, conditions, models, seeds)
     i, n = parse_shard(shard)
     mine = runs[i::n]
-    _record_settings(out_p, size=size, budget=budget, max_rounds=int(max_rounds))
+    _record_settings(
+        out_p,
+        size=size,
+        budget=budget,
+        max_rounds=None if max_rounds is None else int(max_rounds),
+        real_max_rounds=None if real_max_rounds is None else int(real_max_rounds),
+    )
     for spec in mine:
         run_dir = out_p / spec.rel_dir()
         if (run_dir / RESULT_FILE).is_file():
@@ -525,7 +633,17 @@ def run_campaign(
             if spec.driver == "fixed":
                 res = _run_fixed(spec, out_p, size, budget, device)
             else:
-                res = _run_api(spec, out_p, size, max_rounds, mock, budget, device, effort)
+                res = _run_api(
+                    spec,
+                    out_p,
+                    size,
+                    max_rounds,
+                    mock,
+                    budget,
+                    device,
+                    effort,
+                    real_max_rounds=real_max_rounds,
+                )
         except Exception as e:  # noqa: BLE001 - one failed run must not end the campaign
             log.error("run %s failed: %s", spec.label(), e)
             _write_json(
@@ -562,20 +680,23 @@ def prepare(
     size: str = "default",
     conditions: Iterable[str] | None = ("scientist",),
     *,
-    max_rounds: int = DEFAULT_MAX_ROUNDS,
+    max_rounds: int | None = DEFAULT_MAX_ROUNDS,
     budget: str | int | None = None,
     agent_model: str | None = None,
     experiment_timeout: float = 900.0,
+    real_max_rounds: int | None = REAL_MAX_ROUNDS,
 ) -> list[str]:
     """Prepare session directories for an external coding agent.
 
     For every task × seed the full task is written once to ``OUT/_hidden/<task>/seed<k>/`` and,
     for every agent condition, a session is initialized in ``OUT/<public>/<condition>/seed<k>/``
     with ``nefi scientist-session-init`` semantics: public task files only, the condition's
-    experiment budget (``one_shot`` = 1, otherwise ``max_rounds``) and evidence mode
+    experiment budget (``one_shot`` = 1, ``real_scientist`` 12, otherwise ``max_rounds`` on a
+    simulated task and ``real_max_rounds`` on a real-instrument task) and evidence mode
     (``misfit_only`` sets the session's evidence mode; ``no_images`` is a flag the driver must
     honour: do not look at the figures). ``MANIFEST.json`` lists the pending runs, the settings
-    of every condition and the fixed (literal / oracle) runs that :func:`collect` executes.
+    of every condition and the fixed runs (literal, the human baselines that apply, oracle /
+    reference) that :func:`collect` executes.
 
     Args:
         tasks: benchmark tasks (default: all eight).
@@ -584,11 +705,12 @@ def prepare(
         size: task size.
         conditions: conditions to prepare; fixed conditions are only recorded (they need no
             agent), unknown ones raise.
-        max_rounds: experiments of the multi-round conditions.
+        max_rounds: experiments of the multi-round conditions on a simulated task (default 6).
         budget: replaces each task's nefi budget per experiment.
         agent_model: free-text name of the external agent's model, recorded in the manifest
             (``collect`` uses it when ``outcome.json`` names none).
         experiment_timeout: wall-clock limit of one experiment (s).
+        real_max_rounds: the same on a real-instrument task (default 12).
 
     Returns:
         The run directories created or found (absolute paths), in grid order.
@@ -612,8 +734,11 @@ def prepare(
             for cond in conds:
                 if cond in FIXED_CONDITIONS:
                     continue
-                st = condition_settings(cond, max_rounds)
-                man["conditions"][cond] = st
+                real = is_real(task)
+                st = condition_settings(
+                    cond, max_rounds, real=real, real_max_rounds=real_max_rounds
+                )
+                man["conditions"][f"{cond}:real" if real else cond] = st
                 spec = RunSpec(task, cond, seed, None, "external")
                 run_dir = out_p / spec.rel_dir()
                 cfg = SessionConfig(
@@ -652,7 +777,8 @@ def prepare(
         updated=time.strftime("%Y-%m-%dT%H:%M:%S"),
         runs=sorted(known.values(), key=lambda r: r["run_dir"]),
         fixed=[
-            {"task": t, "seed": s, "conditions": list(FIXED_CONDITIONS)} for t, s in sorted(fixed)
+            {"task": t, "seed": s, "conditions": list(fixed_conditions_for(t))}
+            for t, s in sorted(fixed)
         ],
         instructions=(
             "Drive every pending run with the nefi scientist-session-* commands from inside its "
@@ -665,7 +791,13 @@ def prepare(
     )
     man.setdefault("created", man["updated"])
     _write_json(out_p / MANIFEST_FILE, man)
-    _record_settings(out_p, size=size, budget=budget, max_rounds=int(max_rounds))
+    _record_settings(
+        out_p,
+        size=size,
+        budget=budget,
+        max_rounds=None if max_rounds is None else int(max_rounds),
+        real_max_rounds=None if real_max_rounds is None else int(real_max_rounds),
+    )
     return created
 
 
@@ -711,11 +843,13 @@ def _agent_model(run_dir: Path, ident: Mapping[str, Any], res: Mapping[str, Any]
 
 
 def _has_timing(result_path: Path) -> bool:
-    """False for a ``result.json`` written before ``agent_seconds`` existed (re-evaluated)."""
+    """False for a ``result.json`` written before ``agent_seconds`` or ``predictive_chi``
+    existed (re-evaluated)."""
     try:
-        return "agent_seconds" in json.loads(result_path.read_text())
+        res = json.loads(result_path.read_text())
     except (OSError, ValueError):
         return False
+    return "agent_seconds" in res and "predictive_chi" in res
 
 
 def _session_dirs(out: Path) -> list[Path]:
@@ -742,9 +876,9 @@ def collect(
     Every run directory with an ``outcome.json`` (external or API sessions) is evaluated against
     the hidden truth in ``OUT/_hidden`` and gets a ``result.json`` next to it (re-evaluated when
     ``outcome.json`` is newer, when the result predates the timing columns ``agent_seconds`` /
-    ``active_seconds``, or with ``force``). With ``run_fixed`` the literal and oracle runs of
-    every task × seed seen are executed through :func:`~.baselines.run_fixed_model` when their
-    result is missing.
+    ``active_seconds`` or the ``predictive_chi`` column, or with ``force``). With ``run_fixed``
+    the fixed runs of every task × seed seen (:func:`fixed_conditions_for`: literal, the human
+    baselines that apply, oracle / reference) are executed when their result is missing.
 
     Returns:
         The markdown report.
@@ -796,7 +930,7 @@ def collect(
                     if sdir.name[4:].isdigit():
                         pairs.add((tdir.name, int(sdir.name[4:])))
         for task, seed in sorted(pairs):
-            for cond in FIXED_CONDITIONS:
+            for cond in fixed_conditions_for(task):
                 spec = RunSpec(task, cond, seed, None, "fixed")
                 res_p = out_p / spec.rel_dir() / RESULT_FILE
                 if res_p.is_file() and not force:
@@ -866,7 +1000,7 @@ def fill_gains(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     the literal and oracle rows of its task and seed (in place; returns ``rows``)."""
     ref: dict[tuple[str, int, str], float] = {}
     for r in rows:
-        if r.get("condition") in FIXED_CONDITIONS and _finite(r.get("psnr")):
+        if r.get("condition") in REFERENCE_CONDITIONS and _finite(r.get("psnr")):
             ref[(str(r["task"]), int(r["seed"]), str(r["condition"]))] = float(r["psnr"])
     for r in rows:
         key = (str(r.get("task")), int(r.get("seed") or 0))
@@ -982,11 +1116,43 @@ def _present_counts(g: Sequence[Mapping[str, Any]]) -> str:
     return ", ".join(f"{k} {c}/{len(g)}" for k, c in items)
 
 
+def real_label(condition: str) -> str:
+    """The report name of a condition of a real-instrument task (``oracle`` → ``reference``)."""
+    return REAL_LABELS.get(str(condition), str(condition))
+
+
+def _found(g: Sequence[Mapping[str, Any]]) -> str:
+    totals = [float(r["defects_total"]) for r in g if _finite(r.get("defects_total"))]
+    if not totals:
+        return "—"
+    return f"{_ci((r.get('defects_detected') for r in g), 2)} / {int(max(totals))}"
+
+
+def _seconds(g: Sequence[Mapping[str, Any]]) -> str:
+    return _ci((r.get("active_seconds", r.get("compute_seconds")) for r in g), 3)
+
+
+def _real_groups(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[tuple[tuple[str, str, str], list[Mapping[str, Any]]]]:
+    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for r in rows:
+        groups[(str(r["task"]), str(r["condition"]), _model_label(r))].append(r)
+
+    def order(item: tuple[tuple[str, str, str], Any]) -> tuple:
+        (task, cond, model), _ = item
+        return (task, CONDITIONS.index(cond) if cond in CONDITIONS else 99, model)
+
+    return sorted(groups.items(), key=order)
+
+
 def real_tables(rows: Sequence[Mapping[str, Any]]) -> str:
-    """The real-instrument table: the task's dataset-label metrics (2-D defect IoU / Dice and
-    defects found for thermography, PSNR / SSIM against a reference reconstruction for CT), the
-    hold-out fit and the mechanisms each model contains (recorded, never pass / fail). The
-    ``oracle`` condition of a real task runs its expert reference model."""
+    """The real-instrument tables: every condition with the task's dataset-label metrics (2-D
+    defect IoU / Dice and defects found for thermography, PSNR / SSIM against the dataset's
+    reference reconstruction for CT), the predictive χ of the held-out slices and the
+    mechanisms each model contains (recorded, never pass / fail), then the human baselines
+    (:func:`human_baselines_table`). The ``oracle`` condition of a real task runs its
+    hand-built reference model and is labelled ``reference``."""
     headers = [
         "task",
         "condition",
@@ -997,54 +1163,113 @@ def real_tables(rows: Sequence[Mapping[str, Any]]) -> str:
         "defects found",
         "PSNR (dB) ↑",
         "SSIM ↑",
-        "χ_holdout",
+        "predictive χ ↓",
         "mechanisms present",
         "rounds",
         "agent time (s)",
         "experiment time (s)",
     ]
-    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = defaultdict(list)
-    for r in rows:
-        groups[(str(r["task"]), str(r["condition"]), _model_label(r))].append(r)
-
-    def order(item: tuple[tuple[str, str, str], Any]) -> tuple:
-        (task, cond, model), _ = item
-        return (task, CONDITIONS.index(cond) if cond in CONDITIONS else 99, model)
-
     body = []
-    for (task, cond, model), g in sorted(groups.items(), key=order):
-        totals = [float(r["defects_total"]) for r in g if _finite(r.get("defects_total"))]
-        found = "—"
-        if totals:
-            found = f"{_ci((r.get('defects_detected') for r in g), 2)} / {int(max(totals))}"
+    for (task, cond, model), g in _real_groups(rows):
         body.append(
             [
                 task,
-                "expert" if cond == "oracle" else cond,
+                real_label(cond),
                 model,
                 len(g),
                 _ci(r.get("iou_2d") for r in g),
                 _ci(r.get("dice_2d") for r in g),
-                found,
+                _found(g),
                 _ci(r.get("psnr") for r in g),
                 _ci(r.get("ssim") for r in g),
-                _ci((r.get("chi_holdout") for r in g), 3),
+                _ci((r.get("predictive_chi") for r in g), 3),
                 _present_counts(g),
                 _ci((r.get("rounds") for r in g), 2),
                 _ci((r.get("agent_seconds") for r in g), 3),
-                _ci((r.get("active_seconds", r.get("compute_seconds")) for r in g), 3),
+                _seconds(g),
             ]
+        )
+    out = [
+        "### Real instrument data",
+        "",
+        "Recorded data, no planted mechanism and no pixel truth: each task is scored by the "
+        "labels its dataset provides, and `mechanisms present` counts the runs whose model "
+        "contains each mechanism (a record, not a verdict). `predictive χ` is the RMS of "
+        "(data − prediction) / σ over the held-out slices (whole projections or frames), with "
+        "the same data-derived σ for every model: how well a model predicts data it never saw "
+        "(no χ for methods that do not predict the data). `reference` is the task's hand-built "
+        "reference model. Seeds change the initialization only (the hold-out is fixed slices).",
+        "",
+        markdown_table(headers, body),
+        "",
+    ]
+    human = human_baselines_table(rows)
+    if human:
+        out.append(human)
+    return "\n".join(out)
+
+
+def human_baselines_table(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The ``human_baselines`` section of a report: the fixed conditions of every real task
+    (literal, the published methods practitioners use on such data, and the hand-built
+    reference) with their scores, then the definition and citation of each published method.
+    Empty without real-task rows."""
+    fixed = [r for r in rows if is_real_row(r) and r.get("condition") in FIXED_CONDITIONS]
+    if not fixed:
+        return ""
+    headers = [
+        "task",
+        "baseline",
+        "n",
+        "PSNR (dB) ↑",
+        "SSIM ↑",
+        "IoU 2-D ↑",
+        "Dice 2-D ↑",
+        "defects found",
+        "predictive χ ↓",
+        "time (s)",
+    ]
+    body = []
+    for (task, cond, _), g in _real_groups(fixed):
+        body.append(
+            [
+                task,
+                real_label(cond),
+                len(g),
+                _ci(r.get("psnr") for r in g),
+                _ci(r.get("ssim") for r in g),
+                _ci(r.get("iou_2d") for r in g),
+                _ci(r.get("dice_2d") for r in g),
+                _found(g),
+                _ci((r.get("predictive_chi") for r in g), 3),
+                _seconds(g),
+            ]
+        )
+    seen = {str(r.get("condition")) for r in fixed}
+    defs = [
+        f"- `{name}` — {b.definition}. {b.citation}."
+        for name, b in HUMAN_BASELINES.items()
+        if name in seen
+    ]
+    if "literal" in seen:
+        defs.insert(0, "- `literal` — the brief taken literally (a model file inverted by nefi).")
+    if "oracle" in seen:
+        defs.append(
+            "- `reference` — the hand-built reference model of the task (tuned over many "
+            "variants against the recording; a model file inverted by nefi)."
         )
     return "\n".join(
         [
-            "### Real instrument data",
+            "### Human baselines",
             "",
-            "Recorded data, no planted mechanism and no pixel truth: each task is scored by the "
-            "labels its dataset provides, and `mechanisms present` counts the runs whose model "
-            "contains each mechanism (a record, not a verdict). `expert` is the task's reference "
-            "model. Seeds change the hold-out pattern and the initialization only.",
+            "The fixed conditions of the real tasks: what practitioners publish for such data, "
+            "run as published on the fitted entries only (the hold-out never enters) and scored "
+            "like the agents' models. `time` is the wall-clock time of the method (the "
+            "inversion for model files).",
             "",
             markdown_table(headers, body),
+            "",
+            *defs,
             "",
         ]
     )
@@ -1288,7 +1513,7 @@ def report(results_dir: str | Path) -> str:
         "`recovered` means the hidden mechanism passed the task rubric. `agent time` runs from "
         "the agent's first command to the end of its session; `experiment time` is the "
         "wall-clock time of the experiments (sandbox start to evidence). Real-instrument "
-        "tasks are reported in their own table.",
+        "tasks are reported in their own tables, with the published human baselines.",
         "",
         results_tables(rows),
     ]
@@ -1305,15 +1530,23 @@ __all__ = [
     "AGENT_CONDITIONS",
     "COLUMNS",
     "CONDITIONS",
+    "DEFAULT_CONDITIONS",
     "DEFAULT_MODELS",
     "FIXED_CONDITIONS",
+    "HUMAN_CONDITIONS",
+    "REAL_MAX_ROUNDS",
+    "REFERENCE_CONDITIONS",
     "RunSpec",
+    "applies",
     "collect",
     "condition_settings",
     "ensure_task",
     "fill_gains",
+    "fixed_conditions_for",
     "grid",
     "hidden_dir",
+    "human_baselines_table",
+    "is_real",
     "is_real_row",
     "load_results",
     "make_figures",
@@ -1321,6 +1554,7 @@ __all__ = [
     "prepare",
     "public_name",
     "read_results_csv",
+    "real_label",
     "real_tables",
     "report",
     "results_tables",

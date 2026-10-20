@@ -1212,7 +1212,7 @@ NeFTY thermal tomography (pulsed thermography, 3-D inverse heat conduction).
   - `evaluate(self, result: Result, gt: Mapping[str, torch.Tensor], measurement: Measurement | None = None) -> dict[str, float]` — Volumetric metrics, App. H projections and — given the measurement — the surface-fit PSNR of the recovered field's re-simulation next to that of the initial uniform field (the data-fit-paradox diagnostic, NeFTY §5.2 / App. G.2).
   - `field(self) -> NeuralField` — NeFTY neural diffusivity field (App. D.1, Tab. 5).
   - `heads(self) -> Heads`
-  - `initial_condition(self)` — Post-flash temperature (App. A.5): Gaussian (synthetic) or near-uniform flash (PVC).
+  - `initial_condition(self)` — Post-flash temperature (App. A.5): Gaussian (synthetic), near-uniform flash (PVC) or a flash of finite length timed relative to the first frame (``"pulse"``, :class:`~nefi.operators.pde.FlashPulse`).
   - `losses(self) -> LossSet` — Surface MSE + isotropic TV (Eq. 22: lateral periodic differences, zero δz on the last slice, physical spacing).
   - `make_measurement(self, seed: int = 0, scene_class: str | None = None, gt: Mapping[str, torch.Tensor] | None = None) -> tuple[dict[str, torch.Tensor], Measurement]` — Draw a scene, simulate it with the explicit float64 simulator (optionally on a ``sim_supersample``× finer grid), add noise.
   - `metrics(self) -> dict[str, Callable]` — Volumetric metrics of NeFTY App. E.2 / G.5 on the diffusivity field.
@@ -1328,7 +1328,7 @@ Ambient-shift, crop, subsample and package recorded frames as a :class:`Measurem
 
 Convert a unitless depth map (fraction of ``L0``) to physical units.
 
-### `def pvc_overrides(scales: PhysicalScales, *, robin_h: float = 0.0, lateral: str = 'neumann', alpha_contrast: float = 50.0, flash_width_z: float | None = None) -> dict[str, Any]`
+### `def pvc_overrides(scales: PhysicalScales, *, robin_h: float = 0.0, lateral: str = 'neumann', alpha_contrast: float = 50.0, flash_width_z: float | None = None, front_h: float ...`
 
 The three PVC adaptations of App. H.2 as config overrides.
 

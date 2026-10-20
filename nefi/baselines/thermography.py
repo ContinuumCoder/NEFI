@@ -130,6 +130,7 @@ def tsr(
     t0: float | None = None,
     mask_k: float = 2.0,
     eps: float = 1e-12,
+    times: Sequence[float] | torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Thermographic Signal Reconstruction depth map from surface frames ``(n_t, H, W)``.
 
@@ -142,12 +143,24 @@ def tsr(
         frames: ambient-shifted, positive surface temperatures at times ``t0 + i·dt``.
         dt: frame spacing; ``t0`` defaults to ``dt`` (first frame one step after the flash).
         alpha: bulk diffusivity.
+        times: explicit, increasing sample times after the flash (``n_t`` of them, all > 0) for
+            frames that are not evenly spaced; they replace ``t0 + i·dt``.
     """
     x = torch.as_tensor(frames).detach().double().clamp_min(eps)
     n_t = x.shape[0]
-    t = (float(t0) if t0 is not None else float(dt)) + float(dt) * torch.arange(
-        n_t, dtype=torch.float64, device=x.device
-    )
+    if times is not None:
+        t = (
+            times.detach().to(torch.float64)
+            if torch.is_tensor(times)
+            else torch.tensor([float(v) for v in times], dtype=torch.float64)
+        )
+        t = t.to(x.device).reshape(-1)
+        if t.numel() != n_t or not bool((t > 0).all()) or not bool((t[1:] > t[:-1]).all()):
+            raise ValueError(f"tsr: times must be {n_t} increasing positive values, got {t}")
+    else:
+        t = (float(t0) if t0 is not None else float(dt)) + float(dt) * torch.arange(
+            n_t, dtype=torch.float64, device=x.device
+        )
     lt = torch.log(t)
     powers = torch.stack([lt**k for k in range(order + 1)], dim=1)  # (n_t, order+1)
     y = torch.log(x).reshape(n_t, -1)  # (n_t, P)

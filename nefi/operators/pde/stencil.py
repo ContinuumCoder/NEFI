@@ -20,6 +20,24 @@ Boundary conditions, per axis (NeFTY App. A.5 / D.2):
 * ``"robin"`` (last axis only) — adiabatic front face, convective back face
   ``n·(α∇T) = -h T`` (homogeneous form after the ambient shift). The finite-volume flux balance on
   a back-face cell adds the diagonal sink ``β = h/Δz`` (App. D.2), keeping ``L`` symmetric.
+* ``front_h`` (any non-periodic last axis) — the same Robin condition on the front face
+  ``z = 0`` (sink ``h_f/Δz`` on the front cells); 0, the NeFTY setting, is adiabatic.
+
+The Robin coefficients may be 0-d tensors (or maps of the in-plane shape) carrying gradients, so a
+loss coefficient can be estimated with the field. Units: ``h = h_phys / (ρ c_p)`` (a velocity,
+m/s for a heat-transfer coefficient ``h_phys`` in W/m²K and a volumetric heat capacity ``ρ c_p``
+in J/m³K), in the solver's length / time units; the Biot number of a slab of thickness ``H`` is
+``h H / α``.
+
+**Non-uniform depth cells** (``depth_spacing``, thicknesses ``h_k`` along the last axis): the flux
+through the face between cells ``k`` and ``k+1`` is ``G_{k+1/2} (T_{k+1} − T_k)`` with the
+series conductance of the two half cells, ``G = 2 α_k α_{k+1} / (h_k α_{k+1} + h_{k+1} α_k)``
+(NeFTY Prop. 1 for unequal cells: the thickness-weighted harmonic mean over the centre distance),
+and the balance of cell ``k`` divides by its thickness, ``h_k dT_k/dt = Σ fluxes``. Then
+``L = M⁻¹ K`` with the relative cell volumes ``M = diag(h_k / h̄)`` and a symmetric ``K``, so
+``L`` itself is not symmetric; ``A = I − Δt L`` is solved in the same row-scaled form (the Jacobi
+and Chebyshev iterations are identical to those of the symmetric ``M A``, and CG runs on ``M A``),
+and the discrete adjoint works with ``ν = M⁻¹ μ`` (see :mod:`.adjoint`).
 
 All operations are plain tensor ops, hence autodiff-compatible w.r.t. both ``T`` and ``α`` and
 device-agnostic (CPU / CUDA / MPS). Two equivalent implementations of a stencil application exist
@@ -64,6 +82,8 @@ __all__ = [
     "ImplicitSystem",
     "apply_A",
     "apply_diffusion",
+    "check_depth_spacing",
+    "depth_face_conductance",
     "diagonal_A",
     "face_coefficients",
     "face_conductances",
@@ -81,20 +101,34 @@ __all__ = [
 class BoundarySpec:
     """Per-axis boundary conditions of the diffusion operator (NeFTY App. A.5 / D.2).
 
+    Robin form (ambient-shifted temperature ``T``, outward normal ``n``)::
+
+        n·(α ∇T) = −h T        (−k ∂T/∂n = h_phys (T − T_amb), divided by ρ c_p)
+
+    so ``h = h_phys / (ρ c_p)`` is a velocity in the solver's units (length / time; physical:
+    m/s; in the unitless form of :mod:`~nefi.instances.thermal_tomography.realdata`,
+    ``h_sim = h_phys / (ρ c_p) · t_total / L0``). The finite-volume balance of a face cell of
+    thickness ``Δz`` adds the diagonal sink ``β = h / Δz`` (App. D.2).
+
     Args:
         kinds: one entry per grid axis, each ``"periodic"``, ``"neumann"`` or (last axis only)
-            ``"robin"`` (adiabatic front face ``z = 0``, convective back face ``z = H``).
-        robin_h: convective coefficient ``h ≥ 0`` of the back-face Robin condition
-            ``n·(α∇T) = -h T`` (ambient-shifted). Ignored unless the last axis is ``"robin"``.
+            ``"robin"`` (convective back face ``z = H``).
+        robin_h: coefficient ``h ≥ 0`` of the back-face Robin condition. Ignored unless the last
+            axis is ``"robin"``.
+        front_h: coefficient ``h_f ≥ 0`` of the Robin condition on the front face ``z = 0``
+            (0, the default and the NeFTY setting: adiabatic front face). Needs a non-periodic
+            last axis.
     """
 
     kinds: tuple[str, ...]
     robin_h: float = 0.0
+    front_h: float = 0.0
 
     def __post_init__(self) -> None:
         kinds = tuple(str(k).lower() for k in self.kinds)
         object.__setattr__(self, "kinds", kinds)
         object.__setattr__(self, "robin_h", float(self.robin_h))
+        object.__setattr__(self, "front_h", float(self.front_h))
         for i, k in enumerate(kinds):
             if k not in BC_KINDS:
                 raise ConfigError(f"unknown boundary condition {k!r} on axis {i}; use {BC_KINDS}")
@@ -105,6 +139,10 @@ class BoundarySpec:
                 )
         if self.robin_h < 0:
             raise ConfigError(f"robin_h must be >= 0, got {self.robin_h}")
+        if self.front_h < 0:
+            raise ConfigError(f"front_h must be >= 0, got {self.front_h}")
+        if self.front_h > 0 and kinds and kinds[-1] == "periodic":
+            raise ConfigError("front_h needs a non-periodic last (depth) axis")
 
     @property
     def ndim(self) -> int:
@@ -117,19 +155,35 @@ class BoundarySpec:
     def has_robin(self) -> bool:
         return self.kinds[-1] == "robin" and self.robin_h > 0.0
 
+    @property
+    def has_front(self) -> bool:
+        """Whether the front face ``z = 0`` has a (static) Robin sink."""
+        return self.kinds[-1] != "periodic" and self.front_h > 0.0
+
     @staticmethod
     def parse(
-        bc: BoundarySpec | str | Sequence[str] | None, ndim: int, robin_h: float | None = None
+        bc: BoundarySpec | str | Sequence[str] | None,
+        ndim: int,
+        robin_h: float | None = None,
+        front_h: float | None = None,
     ) -> BoundarySpec:
         """Normalize a boundary-condition spec.
 
         ``None`` gives the synthetic-benchmark default (periodic lateral axes, adiabatic
         through-thickness axis, NeFTY App. A.5); a single string applies to every axis (a
         ``"robin"`` string means periodic lateral + Robin back face); a sequence gives one kind per
-        axis.
+        axis. ``robin_h`` / ``front_h`` (when not ``None``) replace the coefficients of a given
+        spec.
         """
         if isinstance(bc, BoundarySpec):
-            spec = bc if robin_h is None else BoundarySpec(bc.kinds, robin_h)
+            if robin_h is None and front_h is None:
+                spec = bc
+            else:
+                spec = BoundarySpec(
+                    bc.kinds,
+                    bc.robin_h if robin_h is None else robin_h,
+                    bc.front_h if front_h is None else front_h,
+                )
         else:
             if bc is None:
                 kinds: tuple[str, ...] = ("periodic",) * (ndim - 1) + ("neumann",)
@@ -137,10 +191,48 @@ class BoundarySpec:
                 kinds = ("periodic",) * (ndim - 1) + ("robin",) if bc == "robin" else (bc,) * ndim
             else:
                 kinds = tuple(bc)
-            spec = BoundarySpec(kinds, 0.0 if robin_h is None else robin_h)
+            spec = BoundarySpec(
+                kinds, 0.0 if robin_h is None else robin_h, 0.0 if front_h is None else front_h
+            )
         if spec.ndim != ndim:
             raise ConfigError(f"boundary spec {spec.kinds} has {spec.ndim} axes, grid has {ndim}")
         return spec
+
+
+def check_depth_spacing(
+    depth_spacing: Sequence[float] | None,
+    n_cells: int | None = None,
+    bc: BoundarySpec | None = None,
+) -> tuple[float, ...] | None:
+    """Validate per-cell depth thicknesses (positive, one per cell of the last axis, which must
+    not be periodic); returns them as a tuple of floats (``None`` passes through)."""
+    if depth_spacing is None:
+        return None
+    hs = tuple(float(h) for h in depth_spacing)
+    if not hs or not all(math.isfinite(h) and h > 0 for h in hs):
+        raise ConfigError(f"depth_spacing must be positive cell thicknesses, got {hs}")
+    if n_cells is not None and len(hs) != int(n_cells):
+        raise ConfigError(f"depth_spacing has {len(hs)} cells, the depth axis has {n_cells}")
+    if bc is not None and bc.periodic(bc.ndim - 1):
+        raise ConfigError("non-uniform depth cells need a non-periodic last (depth) axis")
+    return hs
+
+
+def _thickness(depth_spacing: Sequence[float], like: torch.Tensor) -> torch.Tensor:
+    """Depth cell thicknesses as a 1-D tensor (broadcasts along the last grid axis)."""
+    return torch.tensor(tuple(depth_spacing), dtype=like.dtype, device=like.device)
+
+
+def _face_vector(n: int, index: int, value, like: torch.Tensor) -> torch.Tensor:
+    """``value`` placed at ``index`` of a length-``n`` vector along the last grid axis (zeros
+    elsewhere); a tensor ``value`` of the in-plane shape gives ``(*lateral, n)``.
+    Differentiable in ``value``."""
+    e = torch.zeros(n, dtype=like.dtype, device=like.device)
+    e[index] = 1.0
+    if torch.is_tensor(value):
+        v = value.to(dtype=like.dtype, device=like.device)
+        return e * v.unsqueeze(-1) if v.ndim > 0 else e * v
+    return e * float(value)
 
 
 # --------------------------------------------------------------------------------------------
@@ -199,23 +291,76 @@ def face_coefficients(
     return face
 
 
+def depth_face_conductance(
+    alpha: torch.Tensor, thickness: torch.Tensor, mode: str = "harmonic"
+) -> torch.Tensor:
+    """Conductance ``G_{k+1/2}`` (per unit face area) between depth cells ``k`` and ``k+1`` of
+    unequal thicknesses along the last axis.
+
+    Harmonic (NeFTY Prop. 1 for unequal cells): the half cells conduct in series,
+    ``1/G = (h_k/2)/α_k + (h_{k+1}/2)/α_{k+1}``, i.e.
+    ``G = 2 α_k α_{k+1} / (h_k α_{k+1} + h_{k+1} α_k)`` — for equal cells ``ᾱ / h`` with the
+    harmonic mean ``ᾱ``. Arithmetic (the leaky ablation): ``G = (α_k + α_{k+1}) / (h_k + h_{k+1})``.
+
+    Args:
+        alpha: cell diffusivity, depth on the last axis.
+        thickness: 1-D tensor of the cell thicknesses ``h_k`` (length ``alpha.shape[-1]``).
+        mode: ``"harmonic"`` | ``"arithmetic"``.
+
+    Returns:
+        Tensor of ``alpha``'s shape; entry ``k`` holds face ``k+1/2``, the last entry (the boundary
+        face) is zero.
+    """
+    h = thickness.to(dtype=alpha.dtype, device=alpha.device)
+    nb = torch.roll(alpha, shifts=-1, dims=-1)
+    hn = torch.roll(h, shifts=-1, dims=-1)
+    if mode == "harmonic":
+        g = 2.0 * alpha * nb / (h * nb + hn * alpha).clamp_min(torch.finfo(alpha.dtype).tiny)
+    elif mode == "arithmetic":
+        g = (alpha + nb) / (h + hn)
+    else:
+        raise ConfigError(f"unknown face mode {mode!r}; use one of {FACE_MODES}")
+    keep = torch.ones_like(h)
+    keep[-1] = 0.0
+    return g * keep
+
+
 def face_conductances(
     alpha: torch.Tensor,
     spacing: Sequence[float],
     bc: BoundarySpec | str | Sequence[str] | None = None,
     mode: str = "harmonic",
+    depth_spacing: Sequence[float] | None = None,
 ) -> list[torch.Tensor]:
-    """Per-axis face conductances ``a_{i+1/2} = ᾱ_{i+1/2} / Δ_d²`` (App. D.2 notation ``a_pq``).
+    """Per-axis face conductances ``a_{i+1/2}`` of the symmetric form of ``L``.
 
-    Adiabatic / Robin axes get zero conductance on the boundary face.
+    Uniform grid: ``a = ᾱ_{i+1/2} / Δ_d²`` (App. D.2 notation ``a_pq``); ``L`` is symmetric.
+    Non-uniform depth cells (``depth_spacing``, thicknesses ``h_k``, mean ``h̄``): ``L = M⁻¹ K``
+    with ``M = diag(h_k / h̄)``; the returned conductances are those of the symmetric ``K``,
+    ``(h_k / h̄) ᾱ / Δ_d²`` on the lateral axes and ``G_{k+1/2} / h̄``
+    (:func:`depth_face_conductance`) on the depth axis. Adiabatic / Robin axes get zero
+    conductance on the boundary face.
     """
     nd = len(spacing)
     spec = BoundarySpec.parse(bc, nd)
-    return [
+    if depth_spacing is None:
+        return [
+            face_coefficients(alpha, ax, mode, periodic=spec.periodic(ax), ndim=nd)
+            / float(spacing[ax]) ** 2
+            for ax in range(nd)
+        ]
+    hs = check_depth_spacing(depth_spacing, alpha.shape[-1], spec)
+    h = _thickness(hs, alpha)
+    hbar = sum(hs) / len(hs)
+    mass = h / hbar
+    out = [
         face_coefficients(alpha, ax, mode, periodic=spec.periodic(ax), ndim=nd)
         / float(spacing[ax]) ** 2
-        for ax in range(nd)
+        * mass
+        for ax in range(nd - 1)
     ]
+    out.append(depth_face_conductance(alpha, h, mode) / hbar)
+    return out
 
 
 def neighbors(T: torch.Tensor, ndim: int) -> list[torch.Tensor]:
@@ -408,22 +553,34 @@ class DiffusionStencil:
     """Precomputed 2·ndim+1-point stencil of ``L(α)`` (NeFTY Eq. 7 / App. D.2).
 
     The face conductances depend on ``α`` only and are computed once per forward solve, then
-    reused by all ``N_t × K`` inner iterations. The construction is differentiable in ``α`` (the
-    autograd / checkpoint gradient modes and the adjoint's gradient assembly rely on it).
+    reused by all ``N_t × K`` inner iterations. The construction is differentiable in ``α`` and in
+    tensor Robin coefficients (the autograd / checkpoint gradient modes and the adjoint's gradient
+    assembly rely on it).
 
     Args:
         alpha: cell-centred diffusivity of shape ``grid`` (``len(spacing)`` dims).
-        spacing: physical cell size per axis ``(Δx, Δy, Δz)``.
+        spacing: physical cell size per axis ``(Δx, Δy, Δz)`` (with ``depth_spacing`` the last
+            entry is not used).
         bc: boundary conditions (see :class:`BoundarySpec`).
         face_mode: ``"harmonic"`` (Prop. 1, default) or ``"arithmetic"``.
-        robin_h: back-face convective coefficient (overrides the one stored in ``bc``).
+        robin_h: back-face coefficient (overrides the one stored in ``bc``): a float, or a 0-d
+            tensor / a tensor of the in-plane shape (differentiable; needs a ``"robin"`` last
+            axis).
         backend: ``"auto"`` | ``"flat"`` | ``"roll"`` (see the module docstring).
+        front_h: front-face coefficient (overrides ``bc.front_h``), float or tensor as
+            ``robin_h``.
+        depth_spacing: thicknesses of the cells along the last axis (non-uniform depth cells, see
+            the module docstring); ``None`` is the uniform grid of ``spacing``.
 
     Attributes:
         coeffs: list of ``2·ndim`` neighbour coefficient tensors ``[a_{i+1/2}, a_{i-1/2}, ...]``
-            (already divided by ``Δ²``), all ``≥ 0``.
-        beta: Robin sink ``β = h/Δz`` on the back-face cells, or ``None``.
+            (already divided by ``Δ²``, resp. ``G / h_k`` on non-uniform depth cells), all
+            ``≥ 0``.
+        beta: Robin sink ``β = h/Δz`` on the back-face (and ``h_f/Δz`` on the front-face) cells,
+            or ``None``.
         diag: diagonal of ``L`` (``-Σ coeffs - β``).
+        mass: relative cell volumes ``h_k / h̄`` along the last axis (non-uniform depth cells), or
+            ``None``.
     """
 
     def __init__(
@@ -432,8 +589,10 @@ class DiffusionStencil:
         spacing: Sequence[float],
         bc: BoundarySpec | str | Sequence[str] | None = None,
         face_mode: str = "harmonic",
-        robin_h: float | None = None,
+        robin_h: float | torch.Tensor | None = None,
         backend: str = "auto",
+        front_h: float | torch.Tensor | None = None,
+        depth_spacing: Sequence[float] | None = None,
     ) -> None:
         self.ndim = len(spacing)
         if alpha.ndim != self.ndim:
@@ -444,26 +603,75 @@ class DiffusionStencil:
         if face_mode not in FACE_MODES:
             raise ConfigError(f"unknown face mode {face_mode!r}; use one of {FACE_MODES}")
         self.backend = _check_backend(backend)
-        self.bc = BoundarySpec.parse(bc, self.ndim, robin_h)
+        back = robin_h if torch.is_tensor(robin_h) else None
+        front = front_h if torch.is_tensor(front_h) else None
+        self.bc = BoundarySpec.parse(
+            bc,
+            self.ndim,
+            None if back is not None else robin_h,
+            None if front is not None else front_h,
+        )
+        if back is not None and self.bc.kinds[-1] != "robin":
+            raise ConfigError(
+                "a back-face coefficient needs a 'robin' last axis, e.g. bc=('neumann', "
+                f"'neumann', 'robin'); got {self.bc.kinds}"
+            )
+        if front is not None and self.bc.periodic(self.ndim - 1):
+            raise ConfigError("a front-face coefficient needs a non-periodic last (depth) axis")
         self.spacing = tuple(float(s) for s in spacing)
+        self.depth_spacing = check_depth_spacing(depth_spacing, alpha.shape[-1], self.bc)
         self.face_mode = face_mode
         self.grid = tuple(alpha.shape)
         self.dtype, self.device = alpha.dtype, alpha.device
-        self.conductances = face_conductances(alpha, self.spacing, self.bc, face_mode)
+        self.conductances = face_conductances(
+            alpha, self.spacing, self.bc, face_mode, self.depth_spacing
+        )
+        self.mass: torch.Tensor | None = None
+        if self.depth_spacing is not None:
+            self.mass = _thickness(self.depth_spacing, alpha) / self.depth_mean
         coeffs: list[torch.Tensor] = []
         for ax, cp in enumerate(self.conductances):
-            coeffs.append(cp)  # face i+1/2  (neighbour i+1)
-            coeffs.append(torch.roll(cp, shifts=1, dims=ax))  # face i-1/2  (neighbour i-1)
+            plus, minus = cp, torch.roll(cp, shifts=1, dims=ax)  # faces i+1/2 and i-1/2
+            if self.mass is not None:  # L = M⁻¹ K
+                plus, minus = plus / self.mass, minus / self.mass
+            coeffs.append(plus)  # neighbour i+1
+            coeffs.append(minus)  # neighbour i-1
         self.coeffs = coeffs
         diag = -sum(coeffs)
-        self.beta: torch.Tensor | None = None
-        if self.bc.has_robin:
-            beta = torch.zeros(self.grid, device=self.device, dtype=self.dtype)
-            beta[..., -1] = self.bc.robin_h / self.spacing[-1]
-            self.beta = beta
-            diag = diag - beta
+        self.beta: torch.Tensor | None = self._sink(back, front)
+        if self.beta is not None:
+            diag = diag - self.beta
         self.diag = diag
         self._flat: dict[str, tuple] = {}
+
+    @property
+    def depth_mean(self) -> float:
+        """Mean depth cell thickness ``h̄`` (``Δz`` on a uniform grid): the Robin sinks of the
+        symmetric form are ``h / h̄``."""
+        if self.depth_spacing is None:
+            return self.spacing[-1]
+        return sum(self.depth_spacing) / len(self.depth_spacing)
+
+    def _sink(self, back, front) -> torch.Tensor | None:
+        """Robin sinks ``h / Δz_face`` of the back and front faces (``None`` without any)."""
+        hb = back if back is not None else (self.bc.robin_h if self.bc.has_robin else None)
+        hf = front if front is not None else (self.bc.front_h if self.bc.has_front else None)
+        if hf is None and back is None and self.depth_spacing is None:
+            if hb is None:
+                return None
+            beta = torch.zeros(self.grid, device=self.device, dtype=self.dtype)
+            beta[..., -1] = self.bc.robin_h / self.spacing[-1]
+            return beta
+        nz = self.grid[-1]
+        dz = self.depth_spacing or (self.spacing[-1],) * nz
+        like = torch.empty((), dtype=self.dtype, device=self.device)
+        beta = None
+        if hb is not None:
+            beta = _face_vector(nz, nz - 1, hb, like) / dz[-1]
+        if hf is not None:
+            bf = _face_vector(nz, 0, hf, like) / dz[0]
+            beta = bf if beta is None else beta + bf
+        return beta
 
     @property
     def layout(self) -> FlatLayout:
@@ -493,19 +701,22 @@ class DiffusionStencil:
         return out
 
     def bilinear(self, mu: torch.Tensor, T: torch.Tensor) -> torch.Tensor:
-        """``μᵀ L(α) T`` via the symmetric face form ``-Σ_faces a (Δμ)(ΔT) - Σ β μ T``."""
+        """``μᵀ L(α) T`` via the symmetric face form ``-Σ_faces a (Δν)(ΔT) - Σ β_K ν T`` with
+        ``ν = M⁻¹ μ`` and ``β_K = M β`` (``ν = μ``, ``β_K = β`` on a uniform grid)."""
+        nu = mu if self.mass is None else mu / self.mass
         total = torch.zeros((), device=T.device, dtype=T.dtype)
         for ax, cp in enumerate(self.conductances):
             total = (
                 total
                 - (
                     cp
-                    * forward_difference(mu, ax, self.ndim)
+                    * forward_difference(nu, ax, self.ndim)
                     * forward_difference(T, ax, self.ndim)
                 ).sum()
             )
         if self.beta is not None:
-            total = total - (self.beta * mu * T).sum()
+            beta_k = self.beta if self.mass is None else self.beta * self.mass
+            total = total - (beta_k * nu * T).sum()
         return total
 
     def system(self, dt: float) -> ImplicitSystem:
@@ -522,8 +733,9 @@ class ImplicitSystem:
 
     Provides the matrix-free products needed by :func:`~nefi.operators.pde.linear_solvers.jacobi`
     and :func:`~nefi.operators.pde.linear_solvers.conjugate_gradient`, and the fused multi-sweep
-    solvers :meth:`jacobi_sweeps` (NeFTY Eq. 24) and :meth:`chebyshev_sweeps` used by the heat
-    operator.
+    solvers :meth:`jacobi_sweeps` (NeFTY Eq. 24), :meth:`chebyshev_sweeps` and :meth:`line_sweeps`
+    used by the heat operator. On non-uniform depth cells ``A`` is the row-scaled form
+    ``M⁻¹ (M − Δt K)`` of an SPD matrix (``mass`` holds ``M``), strictly diagonally dominant.
     """
 
     def __init__(self, stencil: DiffusionStencil, dt: float) -> None:
@@ -531,6 +743,7 @@ class ImplicitSystem:
         self.dt = float(dt)
         self.ndim = stencil.ndim
         self.backend = stencil.backend
+        self.mass = stencil.mass
         self.diag = 1.0 - self.dt * stencil.diag
         self.offdiag = [-self.dt * c for c in stencil.coeffs]  # entries of R (all <= 0)
         self.inv_diag = 1.0 / self.diag
@@ -698,6 +911,84 @@ class ImplicitSystem:
             y_prev, y = y, torch.lerp(y_prev, lay.weighted_sum(base, w, P), om)
         return lay.from_range(y)
 
+    # -- depth-line (block) Jacobi -----------------------------------------------------------------
+    def line_inverse(self) -> torch.Tensor:
+        """Dense inverses of the depth blocks ``B`` of ``A`` (the diagonal and the two depth
+        neighbours of every lateral position), shape ``(P, nz, nz)`` with ``P`` the number of
+        lateral positions. Built once per system (one batched inverse; differentiable when autograd
+        records)."""
+        nz = self.diag.shape[-1]
+        need_graph = torch.is_grad_enabled() and any(
+            t.requires_grad for t in (self.diag, *self.offdiag[-2:])
+        )
+        hit = self._flat.get("line_inv")
+        if hit is not None and (hit[1] or not need_graph):
+            return hit[0]
+        d = self.diag.reshape(-1, nz)
+        up = self.offdiag[-2].reshape(-1, nz)  # coefficient of neighbour k+1 in row k
+        dn = self.offdiag[-1].reshape(-1, nz)  # coefficient of neighbour k-1 in row k
+        periodic = self.stencil is None or self.stencil.bc.periodic(self.ndim - 1)
+        if d.device.type == "cuda" and nz > 16 and not periodic:
+            # batched LU inverses leave the fast small-matrix path above 16 x 16 (≈ 40 x slower
+            # on CUDA): the Thomas recursion on the identity is a few hundred small kernels
+            inv = _tridiagonal_inverse(d, up, dn)
+        else:
+            eye = torch.eye(nz, dtype=d.dtype, device=d.device)
+            s_up = torch.roll(eye, shifts=1, dims=1)  # row k: a one at column (k + 1) mod nz
+            s_dn = torch.roll(eye, shifts=-1, dims=1)  # row k: a one at column (k - 1) mod nz
+            B = torch.diag_embed(d) + up[..., :, None] * s_up + dn[..., :, None] * s_dn
+            # strictly diagonally dominant blocks: no singularity check (no host synchronization)
+            inv = torch.linalg.inv_ex(B)[0]
+        self._flat["line_inv"] = (inv, need_graph)
+        return inv
+
+    def line_sweeps(self, b: torch.Tensor, x: torch.Tensor, iters: int) -> torch.Tensor:
+        """``iters`` block-Jacobi iterations with an exact solve along every depth line,
+        ``x ← B⁻¹ (b − R_lat x)`` (``B``: the depth blocks of :meth:`line_inverse`, ``R_lat``:
+        the lateral off-diagonals).
+
+        ``A`` is an M-matrix, so the iteration converges (regular splitting). Its contraction
+        depends only on the lateral coupling ``q = Δt Σ_lateral a`` (about ``q / (1 + q)`` per
+        iteration), not on the depth stiffness ``α Δt / Δz²`` that slows Jacobi and Chebyshev
+        iterations on thin or graded depth cells: for thermography plates, whose cells are much
+        thinner than they are wide (``q`` of a few 1e-2), two or three iterations solve a step
+        to float precision. Each iteration is ``2·(ndim − 1)`` multiply-adds and one batched
+        matrix product.
+        """
+        iters = int(iters)
+        if iters <= 0:
+            return x
+        inv = self.line_inverse()
+        nz = self.diag.shape[-1]
+        batch = tuple(b.shape[: b.ndim - self.ndim])
+        lines = inv.shape[0]
+
+        def solve(r: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(inv, r.reshape(*batch, lines, nz, 1)).reshape(r.shape)
+
+        if self.ndim == 1:
+            return solve(b)
+        n_lat = 2 * (self.ndim - 1)
+        if self._flat_ok(b, x):  # lateral neighbours as views of one padded gather
+            lay = self.layout
+            off = self._range("offdiag")
+            base = lay.to_range(b)
+            for _ in range(iters):
+                P = lay.pad_grid(x)
+                r = base
+                for j in range(n_lat):
+                    r = torch.addcmul(r, off[j], lay.neighbor(P, j), value=-1.0)
+                x = solve(lay.from_range(r))
+            return x
+        for _ in range(iters):
+            r = b
+            for ax in range(self.ndim - 1):
+                dim = x.ndim - self.ndim + ax
+                r = torch.addcmul(r, self.offdiag[2 * ax], torch.roll(x, -1, dim), value=-1.0)
+                r = torch.addcmul(r, self.offdiag[2 * ax + 1], torch.roll(x, 1, dim), value=-1.0)
+            x = solve(r)
+        return x
+
     # -- workspace for the gradient-free fused solvers -----------------------------------------
     def _records(self, *tensors: torch.Tensor) -> bool:
         """Whether autograd records through a solve with these inputs (or this system's
@@ -731,6 +1022,26 @@ class ImplicitSystem:
                 )
             self._flat[key] = hit  # type: ignore[index]
         return hit
+
+
+def _tridiagonal_inverse(diag: torch.Tensor, up: torch.Tensor, dn: torch.Tensor) -> torch.Tensor:
+    """Inverses ``(P, n, n)`` of the ``P`` tridiagonal matrices with rows
+    ``dn[:, k] x_{k-1} + diag[:, k] x_k + up[:, k] x_{k+1}`` (``dn[:, 0]`` and ``up[:, -1]``
+    unused): the Thomas recursion applied to all columns of the identity at once, without
+    pivoting (the depth blocks of ``A`` are strictly diagonally dominant). Differentiable."""
+    n = diag.shape[-1]
+    eye = torch.eye(n, dtype=diag.dtype, device=diag.device)
+    m = diag[:, 0]
+    cps = [up[:, 0] / m]
+    dps = [eye[0].expand(diag.shape[0], n) / m[:, None]]
+    for k in range(1, n):
+        m = diag[:, k] - dn[:, k] * cps[-1]
+        cps.append(up[:, k] / m)
+        dps.append((eye[k] - dn[:, k, None] * dps[-1]) / m[:, None])
+    rows = [dps[-1]]
+    for k in range(n - 2, -1, -1):
+        rows.append(dps[k] - cps[k][:, None] * rows[-1])
+    return torch.stack(rows[::-1], dim=1)
 
 
 def _fma_chain(
@@ -794,7 +1105,10 @@ def apply_diffusion(
     spacing: Sequence[float],
     bc: BoundarySpec | str | Sequence[str] | None = None,
     face_mode: str = "harmonic",
-    robin_h: float | None = None,
+    robin_h: float | torch.Tensor | None = None,
+    *,
+    front_h: float | torch.Tensor | None = None,
+    depth_spacing: Sequence[float] | None = None,
 ) -> torch.Tensor:
     """``L(α) T`` — second-order finite-volume diffusion (NeFTY Eq. 7, App. D.2).
 
@@ -805,8 +1119,13 @@ def apply_diffusion(
         bc: boundary conditions (default periodic lateral + adiabatic z).
         face_mode: ``"harmonic"`` (Prop. 1) or ``"arithmetic"``.
         robin_h: back-face convective coefficient for a ``"robin"`` last axis.
+        front_h: front-face coefficient (see :class:`BoundarySpec`).
+        depth_spacing: non-uniform depth cell thicknesses (see :class:`DiffusionStencil`).
     """
-    return DiffusionStencil(alpha, spacing, bc, face_mode, robin_h).apply(T)
+    st = DiffusionStencil(
+        alpha, spacing, bc, face_mode, robin_h, front_h=front_h, depth_spacing=depth_spacing
+    )
+    return st.apply(T)
 
 
 def apply_A(
@@ -816,10 +1135,16 @@ def apply_A(
     spacing: Sequence[float],
     bc: BoundarySpec | str | Sequence[str] | None = None,
     face_mode: str = "harmonic",
-    robin_h: float | None = None,
+    robin_h: float | torch.Tensor | None = None,
+    *,
+    front_h: float | torch.Tensor | None = None,
+    depth_spacing: Sequence[float] | None = None,
 ) -> torch.Tensor:
     """``A(α) T = T - Δt L(α) T`` (NeFTY Eq. 8)."""
-    return DiffusionStencil(alpha, spacing, bc, face_mode, robin_h).system(dt).apply(T)
+    st = DiffusionStencil(
+        alpha, spacing, bc, face_mode, robin_h, front_h=front_h, depth_spacing=depth_spacing
+    )
+    return st.system(dt).apply(T)
 
 
 def diagonal_A(
@@ -828,7 +1153,13 @@ def diagonal_A(
     spacing: Sequence[float],
     bc: BoundarySpec | str | Sequence[str] | None = None,
     face_mode: str = "harmonic",
-    robin_h: float | None = None,
+    robin_h: float | torch.Tensor | None = None,
+    *,
+    front_h: float | torch.Tensor | None = None,
+    depth_spacing: Sequence[float] | None = None,
 ) -> torch.Tensor:
     """Diagonal ``D`` of ``A(α)`` (the Jacobi preconditioner, NeFTY Eq. 24)."""
-    return DiffusionStencil(alpha, spacing, bc, face_mode, robin_h).system(dt).diag
+    st = DiffusionStencil(
+        alpha, spacing, bc, face_mode, robin_h, front_h=front_h, depth_spacing=depth_spacing
+    )
+    return st.system(dt).diag

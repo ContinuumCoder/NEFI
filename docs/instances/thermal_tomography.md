@@ -95,6 +95,10 @@ maps), `loss.png`, `metrics.json`, `config.yaml` and `result.pt`.
   `"periodic"` — circular wrap; `"neumann"` — zero conductance on the boundary face, exactly equivalent
   to the replicate padding of App. D.2 (zero cross-face increment); `"robin"` (last axis only) —
   adiabatic front face and back-face sink `β = h/Δz` from the finite-volume flux balance (App. D.2).
+  Robin form `n·(α∇T) = −hT` with `h = h_phys/(ρc_p)` (a velocity in solver units); `front_h` adds
+  the same sink `h_f/Δz` on the front cells. Both coefficients may be differentiable tensors, and
+  the depth cells may be non-uniform (`L = M⁻¹K`, `M` the relative cell volumes, `K` symmetric;
+  see [Solver options for recorded data](#solver-options-for-recorded-data)).
 * **Implicit Euler** (Eq. 8): `A(α)T^{n+1} = T^n`, `A = I − ΔtL(α)`. `A` is symmetric, has unit
   row-sum excess `A_pp − Σ|A_pq| = 1 + Δtβ_p ≥ 1` (strict diagonal dominance) and is SPD with
   `λ_min(A) ≥ 1` — all checked numerically on dense matrices in the tests for periodic, adiabatic and
@@ -263,6 +267,7 @@ at 50 % of the GT maximum, precision/recall within a `dilate`-voxel tolerance ba
 | Grid Opt. (App. F.2) | same schedule | `grid_lr`, `grid_steps` | `baselines()["grid"]` |
 | Soft PINN (Eq. 4, App. F.1) | T_φ 5 × 128, N_c = 24 576, Adam 1e-3, 22 000 it. | `pinn_*` | `baselines()["pinn_soft"]`, `pinn.py` |
 | Gaussian variance test (App. I) | slope 2α | — | `tests/test_heat_solver.py::test_gaussian_variance_growth` |
+| Recorded-data options (not in paper) | off | `depth_grading`, `depth_cells`, `depth_average`, `front_h`, `readout`, `implicit_substeps` (tuple), `initial: pulse` + `flash_energy` / `flash_time_offset` / `flash_duration` / `flash_alpha` | `heat.DepthGrid`, `heat.FlashPulse`, `stencil.ImplicitSystem.line_sweeps` |
 
 ## Validation (tests)
 
@@ -284,6 +289,14 @@ at 50 % of the GT maximum, precision/recall within a `dilate`-voxel tolerance ba
   symmetrically; the Robin back face loses heat strictly monotonically; `h = 0` recovers conservation.
 * **Multiscale**: `at_resolution` keeps Δt / frames / BCs, rebuilds spacing and `T0`;
   `output_shape` matches; `Measurement.resampled` / `surface_downsample` equal the lateral 2×2 average.
+* **Recorded-data options** (`tests/test_heat_real_options.py`, ~12 s): graded cells against the
+  exact cooling curve (< 2 %, slope within 0.005) and 256 uniform cells (< 0.5 %); a buried defect
+  against 64 nested cells (< 1 %); `M A` symmetric positive definite and the series face
+  conductance; adjoint gradients of α, both Robin coefficients, the flash time offset and the
+  amplitude map against unrolled autograd (≤ 1e-8, equal and graded steps) and `gradcheck`; the
+  pulse's deposited energy (1e-10), its instantaneous and short-pulse limits; the read-out ratio
+  against quadrature; the front-face loss against the explicit simulator; the line solver against
+  a dense solve; the instance options and defaults.
 * **End to end** (smoke preset, seed 0, 3.8 s on one CPU core): IoU 0.97 (uniform start: 0), PSNR 16.6 dB,
   SSIM 0.54, Edge F1 1.0, surface PSNR 45.1 dB vs 21.6 dB for the initial uniform field. Over seeds
   0–4: IoU 0.26–0.97 (mean 0.50), PSNR 15.1 dB; layered scenes (seeds 0–1): IoU 0.46–0.47. The slow
@@ -352,6 +365,83 @@ calibrated per setup (App. H.2); `noise_std="auto"` estimates the camera noise f
 stopping. The hidden-physics benchmark of `nefi.scientist` builds a real task from PVC-Infrared
 sequence Z_005 read from `$NEFI_DATA` (`real_pvc_thermography`, see
 [Real instrument data](../scientist.md#real-instrument-data)).
+
+### Solver options for recorded data
+
+The paper's discretization (uniform depth cells, one implicit step per frame, the front cell as
+the observation) suits the synthetic benchmark. A recorded flash is harder on it: the heat of the
+first post-flash frame sits in a layer thinner than a depth cell (0.2 mm against 0.31 mm on the
+PVC plate), the face temperature falls by a factor 2.6 in the first second, and both faces
+exchange heat with the room. `HeatOperator` has options for this, all off by default (the paper
+preset and its numbers are unchanged):
+
+| option | call convention | what it does |
+|---|---|---|
+| graded depth cells | `depth_grading=h0` (front cell, domain units) with `depth_cells=m`; or `depth_spacing=(h_1, …, h_m)` / a `DepthGrid` | solver cells grow geometrically from `h0` at the front face (`graded_spacing`). The field stays on the domain's uniform grid and is averaged onto the solver cells (`depth_average`, arithmetic by default); finite volumes use the series conductance `2α_kα_{k+1}/(h_kα_{k+1} + h_{k+1}α_k)` of unequal cells (Prop. 1); the adjoint runs on `ν = M⁻¹μ` (see `adjoint.py`). Coarse multiscale levels keep the stretching (halving the cells merges pairs) |
+| time grading | `substeps=(k_1, k_2, …)`, one count per frame interval (a shorter tuple repeats its last entry) | short implicit steps right after the flash; one system per distinct step size, same adjoint |
+| depth-line solver | `solver="line", inner_iters=2` | exact solves along every depth column plus lateral block-Jacobi iterations: the contraction depends on the lateral coupling `q = Δt Σ a_lateral` (≤ 0.08 on the PVC plate), not on the depth stiffness `αΔt/Δz²` (up to ≈ 17 on 0.1 mm cells) that slows Jacobi and Chebyshev |
+| Robin coefficients | call arguments `robin_h=h`, `front_h=h_f` (floats, 0-d or in-plane tensors, differentiable); `front_h=` also in the constructor | `n·(α∇T) = −hT` on the back face (needs `bc=(…, "robin")`) and on the front face; `h = h_phys/(ρc_p)` in solver units (unitless form: `h_phys/(ρc_p)·t_total/L0`) |
+| flash timing | `initial=FlashPulse(energy, time_offset=τ, duration=d, alpha=a)`; call argument `time_offset=τ` (tensor) | the exact half-space temperature at frame 0 of a flash that deposits `energy` (`∫T dz`) at a constant rate over `d`, starting `τ` before frame 0; `d = 0` is the Gaussian layer of width `√(2aτ)` (`width_z=w` gives it directly); `alpha=None` takes the solver's front cells per pixel |
+| amplitude map | call argument `amplitude=m` (0-d or in-plane), or `amplitude=` in the constructor | multiplies the initial temperature (e.g. a lamp footprint), so the in-plane heat flow of an uneven flash is part of the model |
+| front-face read-out | `readout="surface"` | front cell × (face value / front-cell average) of the homogeneous half-space solution from the same flash layer; needs `GaussianFlash`, `UniformFlash` or `FlashPulse` |
+
+**When the read-out matters.** The front-cell average of a Gaussian layer of width `w` in a cell
+of thickness `h0` is low by ≈ `h0²/(6w²)`: the 0.21 mm layer of the first PVC frame reads 0.71 of
+its face value in a 0.31 mm cell (16 uniform cells; the surface-vs-first-cell ratio 1.41) and 0.96
+in a 0.1 mm cell; one second later (`w ≈ 0.62 mm` at 0.171 mm²/s) 0.96 and 0.996. The read-out is
+exact for a homogeneous half-space and tends to 1 once the layer is much thicker than the front
+cell; it does not correct the dynamics of a coarse grid, which keeps the heat in its thick front
+cell too long.
+
+**Validation** (`tests/test_heat_real_options.py`; numbers below from 1-D columns at the scales of
+the PVC task: 5 mm plate, 0.171 mm²/s, an instantaneous flash 0.169 s before frame 0, frames
+0–36 s, against the exact cooling `E/√(πα(t + τ))` of an adiabatic plate with its back-face
+images):
+
+| solver | implicit steps | max error, 0–36 s | rms error, 12 task frames | frame 0 / 1 s / 2 s |
+|---|---|---|---|---|
+| 16 uniform cells, 4 steps/s, front cell (the PVC task until now) | 144 | 22.3 % | 6.7 % | −22.3 / +4.3 / +3.2 % |
+| 16 uniform cells, 4 steps/s, surface read-out | 144 | 8.6 % | — | 0 / +8.6 / +5.5 % |
+| 16 graded cells (0.1 mm), steps `ε = 0.1` of the layer age, surface | 67 | 2.2 % | 1.7 % | 0 / +2.2 / +2.1 % |
+| same, `ε = 0.05` | 113 | 1.25 % | 0.99 % | 0 / +1.25 / +1.18 % |
+| same, `ε = 0.03` | 181 | 0.88 % | 0.69 % | 0 / +0.88 / +0.81 % |
+| same, `ε = 0.02` | 260 | 0.70 % | 0.53 % | 0 / +0.70 / +0.62 % |
+| 512 uniform cells, `ε = 0.005` | 995 | 0.11 % | 0.09 % | |
+
+The step schedule `k_n = ⌈1/(ε (n + ½ + τ))⌉` sub-steps in the `n`-th second keeps the relative
+step `Δt/(t + τ)` near `ε`; what remains on the graded grid is almost a uniform offset of the frames
+after frame 0 (first-order time error; refining only the first second does not remove it), and the
+log-log slope of the cooling between 1 and 13 s is 0.5001 with steps (16, 8, 4, 4, 2, 2, 2, 2, 1, …)
+(exact 0.5000; 16 uniform cells at 4 steps/s: 0.512). 16 graded cells against 256 uniform
+cells at the same steps differ by < 0.5 %. A 1:20 defect buried at three depths under 16 graded
+cells reproduces 64 nested solver cells within 0.2–1.5 % (arithmetic overlap average; harmonic
+2–4 %, because it also insulates the straddling cell laterally around a finite defect). Gradients
+of the adjoint (fused and per step) and of checkpointing agree with unrolled autograd to ≤ 1e-8
+(6e-14 typical) for α, both Robin coefficients, the flash time offset and the amplitude map, with
+equal and with graded time steps; `gradcheck` passes. Uniform `depth_spacing` reproduces the
+default path to 2e-16.
+
+**Fit to the recorded cooling curve** (1-D column, PVC-Infrared Z_005 defect-free region, flash
+energy, diffusivity, delay and both face coefficients free; rms of the relative misfit over the
+12 task frames):
+
+| solver | rms misfit | α (mm²/s) | delay (s) | h back / front (mm/s) |
+|---|---|---|---|---|
+| 16 uniform cells, 4 steps/s, front cell | 1.53 % | 0.43 | 0.117 | 0.12 / 0 |
+| 16 graded cells (0.1 mm), 4 steps/s, surface | 1.18 % | 0.37 | 0.160 | 0.11 / 0 |
+| 16 graded cells (0.1 mm), steps (16, 8, 4, 4, 2, 2, 2, 2, 1), surface | 0.63 % | 0.175 | 0.163 | 5.4e-3 / 5.6e-4 |
+| 128 uniform cells, ≈ 1000 steps (converged) | 0.65 % | 0.171 | 0.169 | 5.3e-3 / 7.6e-4 |
+
+Over a 36-s window the diffusivity and the back-face coefficient are nearly degenerate: fits can
+also land at α ≈ 0.26–0.29 mm²/s with h ≈ 0.09 mm/s (rms 0.44–0.47 %). The recording's late
+plateau (150 counts above the cold image at 60 s, 136 at 180 s) puts the total face coefficient at
+≈ 0.004 mm/s, the physical branch; bound a fitted loss coefficient accordingly.
+
+**On the full recording** (the real PVC task of `nefi.scientist`, 32 × 32 × 16, seeds 0–2), the
+hand-built reference rebuilt with these options predicts the three held-out frames with
+χ 1.33–1.45 instead of 3.2–4.0 and fits the stated bulk diffusivity instead of twice it, but its
+App. H.3 footprint IoU drops from 0.34–0.43 to 0.27 (a very shallow 15-mm hole at the resolution
+of the 0.31-mm depth cells); see [Real instrument data](../scientist.md#flash-thermography-of-a-pvc-plate).
 
 ## Failure modes and limitations
 

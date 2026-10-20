@@ -12,10 +12,13 @@ tasks:
   - ct_transmission
   - holography_distance
   - deconv_wrong_width
-conditions: [literal, oracle, scientist, one_shot, no_images, misfit_only]
+# the human baselines (fbp, tikhonov, tv_nominal; nefty_app_h, ppt, tsr) run only on the real tasks
+conditions: [literal, fbp, tikhonov, tv_nominal, nefty_app_h, ppt, tsr, oracle, scientist, one_shot,
+             no_images, misfit_only]
 models: [claude-opus-5-5, claude-sonnet-5-5]
 seeds: 3              # seeds 0, 1, 2
 max_rounds: 6         # experiments of scientist / no_images / misfit_only (one_shot has 1)
+real_max_rounds: 12   # the same on the real-instrument tasks (real_scientist always has 12)
 size: default         # "tiny" for smoke tests
 out: runs/scientist_bench
 # conditions prepared for an external coding agent (scientist-bench --prepare)

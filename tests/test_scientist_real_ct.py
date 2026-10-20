@@ -16,7 +16,7 @@ import nefi
 from nefi.physics.fanbeam import FanBeamOperator
 from nefi.scientist.bench import campaign as C
 from nefi.scientist.bench import tasks as T
-from nefi.scientist.bench.baselines import expert_source
+from nefi.scientist.bench.baselines import expert_source, reference_source
 from nefi.scientist.bench.evaluate import check_rubric, ct_support_metrics, evaluate
 from nefi.scientist.model_spec import NuisanceForward, load_module, validate
 from nefi.scientist.task import HIDDEN_FILES, Task
@@ -112,8 +112,14 @@ def test_walnut_task_from_a_synthetic_scan(walnut_bundle):
     assert float(gt.min()) >= 0.0 and 0.2 < float(b.arrays["support"].mean()) < 0.9
     task = b.to_task()
     assert task.name == "microct_walnut" and task.hidden.extra["expert_source"] == b.oracle_source
-    assert expert_source(b) == expert_source(task) == b.oracle_source
-    assert task.data.noise_std is None and task.holdout_mask().float().mean() > 0.05
+    assert expert_source(b) == reference_source(task) == b.oracle_source
+    assert task.hidden.extra["reference_source"] == b.oracle_source
+    assert task.data.noise_std is None and task.data.noise_model is None  # the brief says nothing
+    # whole projections are held out: views 3 and 9 of the 12
+    hold = task.holdout_mask()
+    assert [k for k in range(12) if hold[k].all()] == [3, 9] and int(hold.sum()) == 2 * 16
+    assert task.real_data and task.summary()["holdout_kind"] == "slices"
+    assert "2 of 12 (indices 3, 9;" in task.summary()["holdout"]
 
 
 @pytest.mark.parametrize("which", ["walnut", "lotus"])
@@ -261,7 +267,7 @@ def test_fixed_runs_are_scored_against_the_reference(walnut_bundle, tmp_path):
     assert "centre_of_rotation" in rows[1]["mechanisms_present"]
     assert rows[1]["psnr"] > rows[0]["psnr"]
     text = C.results_tables(rows)
-    assert "### Real instrument data" in text and "| real_walnut_ct | expert |" in text
+    assert "### Real instrument data" in text and "| real_walnut_ct | reference |" in text
     assert "### Mechanism" not in text
 
 

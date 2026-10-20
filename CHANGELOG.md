@@ -24,6 +24,16 @@ All notable changes to this project are documented here. The format follows
   detector shift, an angle offset and a detector tilt (call keywords or trainable parameters),
   with a fan-beam filtered back-projection (`fbp`); it matches the FIPS walnut's own system
   matrix to a correlation of 0.99996.
+- **Heat solver options for recorded thermography** (`nefi.operators.pde`, all off by default):
+  graded depth cells (`HeatOperator(depth_grading=..., depth_cells=...)`, `depth_spacing=`,
+  `DepthGrid`, `graded_spacing`; finite volumes on unequal cells with series face conductances
+  and the matching discrete adjoint; the field stays on the domain's grid), sub-step counts per
+  frame interval (`substeps=(16, 8, 4, ...)`), a depth-line solver (`solver="line"`), Robin
+  coefficients of the back and front faces as differentiable call arguments
+  (`HEAT(fields, robin_h=..., front_h=...)`), a flash of finite length timed relative to the first
+  frame (`FlashPulse`, differentiable `time_offset=`), an in-plane `amplitude=` map and the
+  front-face read-out `readout="surface"`; the thermal instance exposes them as config fields.
+  The real PVC task's brief lists them, and its reference model uses them.
 
 ## [0.2.1] - 2026-10-19
 

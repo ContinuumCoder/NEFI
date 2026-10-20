@@ -29,7 +29,10 @@ A model file is one small Python module (:data:`EXAMPLE_SOURCE` is a complete on
   assigned once at top level (defaults: ``{}``, ``"nonnegative"``, ``"auto"``, ``"neural"`` and,
   for ``BUDGET``, the budget of the task; a ``BUDGET`` can only lower it); every parameter
   has finite bounds ``min < max`` (``min > 0`` with ``log: true``) and ``min <= init <= max``;
-  the prior parses in nefi's prior DSL;
+  the prior parses in nefi's prior DSL; ``NOISE`` is a noise-model name, a known σ, or a
+  signal-dependent model ``{"kind": "affine", "a": a, "b": b}`` (σ = a + b·|y_pred|) or
+  ``{"kind": "poisson_gaussian", "gain": g, "read": r}`` (σ² = g·max(y_pred, 0) + r²)
+  (:func:`parse_noise`);
 * ``forward(x, p)`` is defined at top level.
 
 Bounded parameters are optimized through a sigmoid (in log space when ``log: true``) inside
@@ -69,6 +72,12 @@ CONTRACT_DEFAULTS: dict[str, Any] = {
 CONTRACT_NAMES: tuple[str, ...] = tuple(CONTRACT_DEFAULTS)
 NOISE_MODELS: tuple[str, ...] = ("auto", "gaussian", "poisson", "robust")
 _NOISE_ALIASES = {"huber": "robust", "mse": "gaussian", "l2": "gaussian"}
+#: signal-dependent noise models of ``NOISE = {"kind": ..., ...}`` and their numeric keys:
+#: ``affine``: σ = a + b·|y_pred|; ``poisson_gaussian``: σ² = gain·max(y_pred, 0) + read²
+SIGNAL_NOISE_KEYS: dict[str, tuple[str, str]] = {
+    "affine": ("a", "b"),
+    "poisson_gaussian": ("gain", "read"),
+}
 REPRESENTATIONS: tuple[str, ...] = ("neural", "hash", "grid", "lowrank")
 BUDGET_NAMES: tuple[str, ...] = ("quick", "default", "thorough")
 #: at most this many nuisance parameters per model
@@ -134,7 +143,9 @@ PARAMS = {                        # nuisance parameters nefi estimates jointly w
     "offset":    {"init": 0.0, "min": -1.0, "max": 1.0},
 }
 PRIOR = "nonnegative + piecewise_constant"   # nefi prior DSL (one head prior + penalties)
-NOISE = "auto"                    # "auto" | "gaussian" | "poisson" | "robust" | float sigma
+NOISE = "auto"                    # "auto" | "gaussian" | "poisson" | "robust" | float sigma |
+                                  # {"kind": "affine", "a": a, "b": b} |
+                                  # {"kind": "poisson_gaussian", "gain": g, "read": r}
 REPRESENTATION = "neural"         # "neural" | "hash" | "grid" | "lowrank"
 BUDGET = "default"                # may only lower the task budget
 
@@ -254,7 +265,9 @@ class ModelSpec:
         hypothesis: the module docstring (the hypothesis in words).
         params: bounded nuisance parameters by name.
         prior: nefi prior DSL string.
-        noise: ``"auto" | "gaussian" | "poisson" | "robust"`` or a known σ.
+        noise: ``"auto" | "gaussian" | "poisson" | "robust"``, a known σ, or a signal-dependent
+            model ``{"kind": "affine", "a", "b"}`` / ``{"kind": "poisson_gaussian", "gain",
+            "read"}`` (:func:`parse_noise`).
         representation: ``"neural" | "hash" | "grid" | "lowrank"``.
         budget: nefi budget of the experiment (it can only lower the task budget; ``None``:
             the task budget).
@@ -266,7 +279,7 @@ class ModelSpec:
     hypothesis: str
     params: dict[str, ParamSpec]
     prior: str
-    noise: str | float
+    noise: str | float | dict[str, Any]
     representation: str
     budget: str | int | None  # None: the task budget
     model_id: str | None = None
@@ -309,7 +322,7 @@ class ModelSpec:
             hypothesis=d.get("hypothesis", ""),
             params={k: ParamSpec(k, **v) for k, v in (d.get("params") or {}).items()},
             prior=d.get("prior", CONTRACT_DEFAULTS["PRIOR"]),
-            noise=d.get("noise", CONTRACT_DEFAULTS["NOISE"]),
+            noise=parse_noise(d.get("noise", CONTRACT_DEFAULTS["NOISE"]))[0],
             representation=d.get("representation", CONTRACT_DEFAULTS["REPRESENTATION"]),
             budget=d.get("budget", CONTRACT_DEFAULTS["BUDGET"]),
             model_id=d.get("model_id"),
@@ -482,17 +495,86 @@ def _parse_params(obj: Any, errors: list[str]) -> dict[str, ParamSpec]:
     return out
 
 
-def _parse_noise(v: Any, errors: list[str]) -> str | float:
+_NOISE_HELP = (
+    f"NOISE must be one of {NOISE_MODELS}, a positive number (a known σ), "
+    '{"kind": "affine", "a": a, "b": b} (σ = a + b·|prediction|) or '
+    '{"kind": "poisson_gaussian", "gain": g, "read": r} (σ² = g·max(prediction, 0) + r²)'
+)
+
+
+def _parse_signal_noise(v: dict, errors: list[str]) -> dict[str, Any] | None:
+    kind = v.get("kind")
+    kind = kind.strip().lower() if isinstance(kind, str) else kind
+    if kind not in SIGNAL_NOISE_KEYS:
+        errors.append(f"NOISE dict: 'kind' must be one of {tuple(SIGNAL_NOISE_KEYS)}, got {kind!r}")
+        return None
+    keys = SIGNAL_NOISE_KEYS[kind]
+    unknown = sorted(set(map(str, v)) - {"kind", *keys})
+    missing = [k for k in keys if k not in v]
+    if unknown or missing:
+        errors.append(
+            f"NOISE {kind!r} takes exactly the keys 'kind', {', '.join(repr(k) for k in keys)}"
+            + (f"; unknown {unknown}" if unknown else "")
+            + (f"; missing {missing}" if missing else "")
+        )
+        return None
+    vals = {k: v[k] for k in keys}
+    bad = [k for k, x in vals.items() if not (_is_number(x) and float(x) >= 0)]
+    if bad:
+        errors.append(
+            f"NOISE {kind!r}: {bad[0]!r} must be a finite number >= 0, got {vals[bad[0]]!r}"
+        )
+        return None
+    if all(float(x) == 0.0 for x in vals.values()):
+        errors.append(f"NOISE {kind!r}: the parameters cannot all be zero (σ would vanish)")
+        return None
+    return {"kind": kind, **{k: float(x) for k, x in vals.items()}}
+
+
+def parse_noise(v: Any) -> tuple[str | float | dict[str, Any], list[str]]:
+    """Normalize a ``NOISE`` value: ``(noise, errors)``.
+
+    Accepts ``"auto" | "gaussian" | "poisson" | "robust"`` (and the aliases ``"huber"``,
+    ``"mse"``, ``"l2"``), a positive number (a known σ), or a signal-dependent model as a dict:
+    ``{"kind": "affine", "a": a, "b": b}`` (σ = a + b·|y_pred| per entry) or
+    ``{"kind": "poisson_gaussian", "gain": g, "read": r}`` (σ² = g·max(y_pred, 0) + r²), with
+    finite numbers ``>= 0`` that are not all zero. Tasks use the same rules for the noise model
+    they declare (:class:`~nefi.scientist.task.TaskData`).
+
+    Example::
+
+        parse_noise({"kind": "affine", "a": 2.0, "b": 0.01})
+        # ({'kind': 'affine', 'a': 2.0, 'b': 0.01}, [])
+    """
+    errors: list[str] = []
     if isinstance(v, str):
         key = _NOISE_ALIASES.get(v.strip().lower(), v.strip().lower())
         if key in NOISE_MODELS:
-            return key
-        errors.append(f"NOISE must be one of {NOISE_MODELS} or a positive number, got {v!r}")
-        return "auto"
-    if _is_number(v) and float(v) > 0:
-        return float(v)
-    errors.append(f"NOISE must be one of {NOISE_MODELS} or a positive number, got {v!r}")
-    return "auto"
+            return key, errors
+    elif isinstance(v, dict):
+        out = _parse_signal_noise(v, errors)
+        if out is not None:
+            return out, errors
+        return "auto", errors
+    elif _is_number(v) and float(v) > 0:
+        return float(v), errors
+    errors.append(f"{_NOISE_HELP}, got {v!r}")
+    return "auto", errors
+
+
+def noise_label(noise: Any) -> str:
+    """Short text of a ``NOISE`` value for notebooks and evidence (``"affine (a=2, b=0.01)"``)."""
+    if isinstance(noise, Mapping):
+        kind = str(noise.get("kind"))
+        keys = SIGNAL_NOISE_KEYS.get(kind, ())
+        return f"{kind} (" + ", ".join(f"{k}={float(noise[k]):.4g}" for k in keys) + ")"
+    return str(noise)
+
+
+def _parse_noise(v: Any, errors: list[str]) -> str | float | dict[str, Any]:
+    noise, errs = parse_noise(v)
+    errors.extend(errs)
+    return noise
 
 
 def _parse_budget(v: Any, errors: list[str]) -> str | int | None:
@@ -791,12 +873,15 @@ __all__ = [
     "MAX_PARAMS",
     "NOISE_MODELS",
     "REPRESENTATIONS",
+    "SIGNAL_NOISE_KEYS",
     "ModelSpec",
     "ModelValidationError",
     "NuisanceForward",
     "ParamSpec",
     "check_source",
     "load_module",
+    "noise_label",
+    "parse_noise",
     "safe_builtins",
     "validate",
 ]

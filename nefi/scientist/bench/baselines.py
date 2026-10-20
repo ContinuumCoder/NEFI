@@ -7,7 +7,9 @@ Every benchmark task ships two complete model files in its hidden part:
 * the **oracle** model (:func:`oracle_source`) implements the true physics with the hidden
   parameters as bounded ``PARAMS``, as a perfect agent would write it: the ``oracle`` condition,
   the upper reference. A real-instrument task has no planted physics; its oracle slot holds the
-  best hand-made **expert** model (:func:`expert_source`).
+  hand-built **reference** model (:func:`reference_source`; reports call the condition
+  ``reference``), and the published methods practitioners use on such data are further fixed
+  conditions (:mod:`.human`).
 
 :func:`run_fixed_model` runs any model file on a task through the sandboxed runner, exactly as
 an agent's experiment runs, and returns its :class:`~nefi.scientist.evidence.EvidencePacket`::
@@ -60,8 +62,8 @@ def literal_source(task: Any) -> str:
 def oracle_source(task: Any) -> str:
     """The oracle model file of a benchmark task (the true physics, hidden values as PARAMS).
 
-    For a real-instrument task, whose physics nobody planted, this is its expert model
-    (:func:`expert_source`).
+    For a real-instrument task, whose physics nobody planted, this is its hand-built reference
+    model (:func:`reference_source`), which the ``oracle`` condition runs.
     """
     if hasattr(task, "oracle_source") and isinstance(task.oracle_source, str):
         return task.oracle_source
@@ -72,20 +74,25 @@ def oracle_source(task: Any) -> str:
     return str(src)
 
 
-def expert_source(task: Any) -> str:
-    """The expert model file of a real-instrument task: the best hand-made model of the
-    instrument (``hidden.extra["expert_source"]``; the same text is its ``oracle_source``, which
-    the ``oracle`` condition runs). For a simulated task it is the oracle model."""
+def reference_source(task: Any) -> str:
+    """The reference model file of a real-instrument task: the hand-built model of the
+    instrument, tuned over many variants (``hidden.extra["reference_source"]``, formerly
+    ``"expert_source"``; the same text is its ``oracle_source``, which the ``oracle`` condition
+    runs and the reports label ``reference``). For a simulated task it is the oracle model."""
     if hasattr(task, "hidden_extra") and isinstance(task.hidden_extra, dict):
-        src = task.hidden_extra.get("expert_source")
+        extra = task.hidden_extra
+    else:
+        t = _task(task)
+        extra = {} if t.hidden is None else dict(t.hidden.extra)
+    for key in ("reference_source", "expert_source"):
+        src = extra.get(key)
         if isinstance(src, str) and src:
             return src
-    if not hasattr(task, "to_task"):
-        t = _task(task)
-        src = None if t.hidden is None else t.hidden.extra.get("expert_source")
-        if src:
-            return str(src)
     return oracle_source(task)
+
+
+#: the former name of :func:`reference_source`
+expert_source = reference_source
 
 
 def _stored(workdir: Path, source: str, seed: int, budget: Any) -> EvidencePacket | None:
@@ -169,4 +176,11 @@ def run_fixed_model(
     return res.packet
 
 
-__all__ = ["FIXED_TIMEOUT", "expert_source", "literal_source", "oracle_source", "run_fixed_model"]
+__all__ = [
+    "FIXED_TIMEOUT",
+    "expert_source",
+    "literal_source",
+    "oracle_source",
+    "reference_source",
+    "run_fixed_model",
+]

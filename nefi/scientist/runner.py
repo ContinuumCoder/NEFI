@@ -6,18 +6,27 @@ The sandbox (:func:`nefi.scientist.sandbox.run`) starts this module in a fresh p
 1. applies its resource limits, loads the public part of the task (never ``hidden.*``) and the
    model file (validated again, executed with restricted builtins);
 2. builds ``Measurement(y, mask = observed & ~holdout, noise_std = σ)`` with σ known or estimated
-   from all observed entries, wraps ``forward(x, p)`` and its bounded parameters in
+   from all observed entries (:func:`data_sigma`, the same for every model), wraps
+   ``forward(x, p)`` and its bounded parameters in
    ``FunctionOperator(NuisanceForward(...), trainable=True)`` and calls
    :func:`nefi.from_forward` with the model's prior, noise model, representation and budget
-   (the model budget can only lower the task budget);
+   (the model budget can only lower the task budget). ``NOISE = "auto"`` takes the noise model
+   the task declares, if any (:func:`experiment_noise`). A signal-dependent ``NOISE`` dict
+   (``affine`` / ``poisson_gaussian``) makes the data term the weighted least squares
+   ``mean((y − pred)² / σ²)`` with σ per entry from the data (``Measurement.noise_std``, a
+   tensor; :func:`weight_data_term`), since the prediction is not known before the fit;
 3. inverts (CUDA when available, else CPU; seeded and deterministic for a seed). The noise floor
    ends the fit once annealing has finished: nefi's Gaussian rule ``RMSE ≤ τ σ`` for
-   ``NOISE = "auto"`` and, for ``NOISE = "poisson"``, :class:`PoissonDiscrepancyStop` (mean
-   Poisson deviance per fitted entry ``≤ τ²``), both with ``τ = 1``;
-4. writes ``evidence.json`` (:class:`~nefi.scientist.evidence.EvidencePacket`), ``recon.npz``
-   (field, prediction, data, residual, masks) and the figures ``panel.png``,
-   ``panel_misfit.png``, ``residual_spectrum.png`` and ``fit_curve.png`` (for Poisson data the
-   fit curve is the mean deviance per fitted entry, whose noise floor is 1).
+   ``NOISE = "auto"``, for ``NOISE = "poisson"`` :class:`PoissonDiscrepancyStop` (mean
+   Poisson deviance per fitted entry ``≤ τ²``) and for a signal-dependent model
+   :class:`WeightedDiscrepancyStop` (mean ``(residual / σ)²`` per fitted entry ``≤ τ²``), all
+   with ``τ = 1``;
+4. writes ``evidence.json`` (:class:`~nefi.scientist.evidence.EvidencePacket`; χ with the σ of
+   the final prediction under the model's noise, and with a whole-slice hold-out the χ of every
+   slice), ``recon.npz`` (field, prediction, data, residual, masks, σ) and the figures
+   ``panel.png``, ``panel_misfit.png``, ``residual_spectrum.png`` and ``fit_curve.png`` (for
+   Poisson data the fit curve is the mean deviance per fitted entry, for a signal-dependent
+   model the mean ``(residual / σ)²``; both have the noise floor 1).
 
 It always exits 0: any exception is written to ``evidence.json["error"]`` with a short traceback
 of the model-file frames, so the agent can fix its model.
@@ -43,11 +52,13 @@ from .evidence import (
     RunStats,
     compute_evidence,
     field_stats,
+    noise_sigma,
     plot_fit_curve,
     plot_panel,
     plot_residual_spectrum,
+    sigma_map,
 )
-from .model_spec import ModelSpec, NuisanceForward, load_module, validate
+from .model_spec import ModelSpec, NuisanceForward, load_module, noise_label, validate
 from .sandbox import EVIDENCE_FILE, FIGURE_FILES, JOB_FILE, RECON_FILE, Job
 from .task import Task
 
@@ -55,6 +66,92 @@ log = logging.getLogger("nefi.scientist")
 
 #: noise-floor factor ``τ`` of the Poisson discrepancy stop (nefi's Gaussian rule uses τ = 1 too)
 POISSON_TAU = 1.0
+#: noise-floor factor ``τ`` of the discrepancy stop of a signal-dependent noise model
+WEIGHTED_TAU = 1.0
+
+
+def data_sigma(task: Task) -> tuple[float, str, bool, str]:
+    """The noise level of the data themselves: ``(σ, source, estimated, method)``.
+
+    The task's known σ, else nefi's estimate (:func:`nefi.auto.estimate_noise`) on all observed
+    entries (held-out ones included). It depends on the data only, so every model, baseline and
+    benchmark score of a task uses the same value.
+
+    Example::
+
+        sigma, source, estimated, method = data_sigma(task)   # e.g. 8.7, "estimated (...)"
+    """
+    from nefi.auto import estimate_noise
+    from nefi.measurement import Measurement
+
+    if task.data.noise_std is not None:
+        return float(task.data.noise_std), "known", False, "known"
+    probe = Measurement(task.data.y.clone(), mask=task.observed_mask().float())
+    sigma = float(estimate_noise(probe, store=True))
+    method = str(probe.meta.get("noise_estimator", "auto"))
+    return sigma, f"estimated ({method})", True, method
+
+
+def experiment_noise(spec_noise: Any, task: Task) -> Any:
+    """The noise model of an experiment: the model file's ``NOISE``, or, for ``NOISE = "auto"``,
+    the noise model the task declares (``task.data.noise_model``) when there is one."""
+    if spec_noise == "auto" and task.data.noise_model is not None:
+        return task.data.noise_model
+    return spec_noise
+
+
+class WeightedDiscrepancyStop(Callback):
+    """Discrepancy stop of a signal-dependent ``NOISE``: end the native-resolution stage once the
+    mean of ``(residual / σ)²`` over the fitted entries is at most ``τ²`` (σ per entry: the
+    measurement's ``noise_std``; ``τ = 1``: the noise floor).
+
+    The counterpart of nefi's Gaussian rule ``RMSE ≤ τ σ`` for per-entry noise levels; like it,
+    it is only checked once the annealing of the stage has finished. The stage then ends with
+    the stop reason ``"discrepancy"``.
+
+    Args:
+        tau: noise-floor factor ``τ``.
+    """
+
+    def __init__(self, tau: float = WEIGHTED_TAU) -> None:
+        self.tau = float(tau)
+        self._obs: Any = None
+
+    def on_stage_start(self, solver: Any, stage_idx: int, stage: Any) -> None:
+        p = solver.problem
+        native = stage.shape is None or tuple(stage.shape) == tuple(p.domain.shape)
+        self._obs = p.measurement.to(solver.device, solver.dtype) if native else None
+
+    def on_step(self, solver: Any, state: Any) -> None:
+        obs = self._obs
+        if obs is None or obs.noise_std is None or state.pred is None or state.progress < 1.0:
+            return
+        with torch.no_grad():
+            pred = state.pred.detach()
+            if tuple(pred.shape) != tuple(obs.data.shape):
+                return
+            s = torch.as_tensor(obs.noise_std, device=pred.device, dtype=pred.dtype)
+            chi2 = float(obs.masked_mean(((pred - obs.data) / s.clamp_min(1e-30)) ** 2))
+        if chi2 <= self.tau**2:
+            solver.stop_stage = "discrepancy"
+
+
+def weight_data_term(problem: Any) -> float:
+    """Make the data term of ``problem`` the noise-weighted least squares
+    ``mean((pred − y)² / σ²)`` (σ: the measurement's per-entry ``noise_std``) and rescale its
+    weight so that it is worth 1 at the initial iterate, as nefi's automatic balancing makes
+    every data term (the prior strengths stay relative to it). Returns the new weight."""
+    from nefi.losses.data import MSE
+
+    term = MSE(name="data", noise_aware=True)
+    problem.losses.terms["data"] = term
+    stages = problem.curriculum.stages if problem.curriculum is not None else []
+    shape = stages[0].shape if stages else None
+    with torch.no_grad():
+        v = float(term(problem.context(shape, 1.0)))
+    w = 1.0 / v if (math.isfinite(v) and v > 1e-30) else 1.0
+    problem.losses.weights["data"] = w
+    return w
 
 
 def poisson_deviance(y: torch.Tensor, mu: torch.Tensor, mask: torch.Tensor | None = None) -> float:
@@ -211,7 +308,7 @@ def _downsample(xs: list[float], ys: list[float], n: int = 50) -> tuple[list[int
 def run_job(workdir: Path, job: Job) -> EvidencePacket:
     """Run one experiment and return its packet (the caller writes it)."""
     import nefi
-    from nefi.auto import budget_steps, estimate_noise
+    from nefi.auto import budget_steps
     from nefi.errors import ConfigError
     from nefi.measurement import Measurement
     from nefi.operators.function import FunctionOperator
@@ -239,19 +336,25 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
     y = task.data.y
     complex_data = bool(y.is_complex())
     observed = task.observed_mask()
+    holding = bool(job.holdout and task.holdout.active)
     hold = task.holdout_mask() if job.holdout else torch.zeros_like(observed)
     fit = observed & ~hold
-    if task.data.noise_std is not None:
-        sigma, sigma_source, estimated, method = task.data.noise_std, "known", False, "known"
+    sigma, sigma_source, estimated, method = data_sigma(task)
+    noise = experiment_noise(spec.noise, task)
+    signal_noise = isinstance(noise, dict)  # σ per entry: affine / poisson_gaussian
+    noise_params: dict[str, float] | None = None
+    if signal_noise:
+        noise_model = str(noise["kind"])
+        noise_params = {k: float(v) for k, v in noise.items() if k != "kind"}
     else:
-        probe = Measurement(y.clone(), mask=observed.float())
-        sigma = float(estimate_noise(probe, store=True))
-        method = str(probe.meta.get("noise_estimator", "auto"))
-        sigma_source, estimated = f"estimated ({method})", True
+        noise_model = noise if isinstance(noise, str) else "gaussian"
+    noise_std: Any = sigma
+    if signal_noise:  # the data term weights every entry by σ(|y|) of the data
+        noise_std = torch.as_tensor(noise_sigma(noise, _real(y).double()), dtype=torch.float32)
     meas = Measurement(
         y.clone(),
         mask=fit.float(),
-        noise_std=sigma,
+        noise_std=noise_std,
         meta={"noise_std_estimated": estimated, "noise_estimator": method},
     )
     op = FunctionOperator(
@@ -272,23 +375,35 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         extent=task.extent,
         prior=spec.prior,
         representation=spec.representation,
-        noise=spec.noise,
+        noise="auto" if signal_noise else noise,
         field_name=task.field_name,
         budget=budget,
         name=f"{task.name}/{job.model_id}",
         device=job.device,
         seed=job.seed,
+        discrepancy=False if signal_noise else "auto",
     )
-    setup_s = time.perf_counter() - t0
-    noise_model = spec.noise if isinstance(spec.noise, str) else "gaussian"
     callbacks: list[Callback] = []
-    if noise_model == "poisson":
+    auto = problem.meta.setdefault("auto", {})
+    if signal_noise:
+        weight_data_term(problem)
+        callbacks.append(WeightedDiscrepancyStop(WEIGHTED_TAU))
+        origin = "the model file" if isinstance(spec.noise, dict) else "the task (NOISE = auto)"
+        auto["noise"] = (
+            f"{noise_label(noise)} from {origin}: weighted least squares mean((y − pred)² / σ²), "
+            "σ per entry from the data; χ uses σ of the final prediction"
+        )
+        auto["curriculum"] = (
+            f"{auto.get('curriculum', '')}, weighted discrepancy stop (mean (residual / σ)² per "
+            f"fitted entry <= {WEIGHTED_TAU**2:g} once annealed)"
+        ).lstrip(", ")
+    elif noise_model == "poisson":
         callbacks.append(PoissonDiscrepancyStop(POISSON_TAU))
-        auto = problem.meta.setdefault("auto", {})
         auto["curriculum"] = (
             f"{auto.get('curriculum', '')}, Poisson discrepancy stop (mean deviance per fitted "
             f"entry <= {POISSON_TAU**2:g} once annealed)"
         ).lstrip(", ")
+    setup_s = time.perf_counter() - t0
     result = nefi.invert(problem, device=job.device, seed=job.seed, callbacks=callbacks)
 
     # ---- evidence ---------------------------------------------------------------------------
@@ -302,6 +417,7 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
     params = nuisance.estimates()
     dev = problem.device
     x_dev = x.to(dev, problem.dtype)
+    fit_np = fit_r.numpy()
 
     def chi2(p_: torch.Tensor) -> float:
         p_ = p_.detach().cpu().double()
@@ -311,6 +427,9 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         if noise_model == "poisson":
             s2 = p_[fit_r].clamp_min(1e-6)
             return float(torch.mean(r**2 / s2))
+        if signal_noise:
+            s = sigma_map(noise_model, p_.numpy(), sigma, fit_np, noise_params=noise_params)[0]
+            return float(torch.mean(r**2 / torch.as_tensor(s)[fit_r] ** 2))
         return float(torch.mean(r**2)) / sigma**2
 
     sensitivity: dict[str, float] = {}
@@ -342,6 +461,9 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         budget_steps=int(budget_steps(budget, task.shape)),
         decisions={k: str(v) for k, v in (problem.meta.get("auto") or {}).items()},
     )
+    slice_axis = None
+    if holding and task.holdout.kind == "slices":
+        slice_axis = int(task.holdout.axis) % y.ndim  # real-stacked parts are a trailing axis
     packet = compute_evidence(
         model_id=job.model_id,
         y=y_r,
@@ -351,6 +473,10 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         sigma=sigma,
         sigma_source=sigma_source,
         noise_model=noise_model,
+        noise_params=noise_params,
+        sigma_data=sigma,
+        holdout_kind=task.holdout.kind if holding else "none",
+        slice_axis=slice_axis,
         params=params,
         param_sensitivity=sensitivity,
         params_at_bound=nuisance.at_bounds(),
@@ -362,15 +488,13 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
 
     # ---- outputs ----------------------------------------------------------------------------
     y_np, p_np = y_r.numpy(), pred.numpy()
+    s_map = None
     if packet.ok:
-        if noise_model == "poisson":
-            level = float(np.mean(np.abs(p_np[fit_r.numpy()]))) if bool(fit_r.any()) else 1.0
-            s_map = np.sqrt(np.maximum(p_np, max(1e-6, 1e-3 * level)))
-        else:
-            s_map = np.full(y_np.shape, sigma)
+        s_map = sigma_map(noise_model, p_np, sigma, fit_np, noise_params=noise_params)[0]
         z = np.where(obs_r.numpy(), (y_np - p_np) / s_map, np.nan)
     else:
         z = None
+    per_entry = s_map is not None and noise_model not in ("auto", "gaussian", "robust")
     np.savez_compressed(
         workdir / RECON_FILE,
         field=x.numpy(),
@@ -381,16 +505,24 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         holdout=hold_r.numpy(),
         fit=fit_r.numpy(),
         sigma=np.array(sigma),
+        sigma_data=np.array(sigma),
+        sigma_map=s_map if per_entry else np.zeros(0),
         noise_model=np.array(noise_model),
+        noise_params=np.array(json.dumps(noise_params or {})),
+        holdout_kind=np.array(packet.holdout_kind),
+        slice_axis=np.array(-1 if slice_axis is None else slice_axis),
     )
     if job.figures and packet.ok and z is not None:
-        deviance = None
+        curve_kind: str | None = None
+        curve = None
         if noise_model == "poisson" and run.loss_curve:
             # the recorded data loss is the Poisson NLL mean(μ − y ln μ); minus its saturated
             # value mean(y − y ln y) and doubled it is the mean deviance per fitted entry
             yf = y_r[fit_r]
             saturated = float(torch.mean(yf - torch.xlogy(yf, yf))) if yf.numel() else 0.0
-            deviance = [2.0 * (v - saturated) for v in run.loss_curve]
+            curve, curve_kind = [2.0 * (v - saturated) for v in run.loss_curve], "deviance"
+        elif signal_noise:  # the weighted data term is the mean (residual / σ)² itself
+            curve, curve_kind = list(run.loss_curve), "chi2"
         try:
             packet.figures = _figures(
                 workdir,
@@ -398,13 +530,14 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
                 p_np,
                 z,
                 x.numpy(),
-                fit_r.numpy(),
+                fit_np,
                 hold_r.numpy(),
                 complex_data,
                 run,
                 sigma if noise_model in ("auto", "gaussian") else None,
                 title=f"{task.name} · {job.model_id}",
-                deviance_curve=deviance,
+                normalized_curve=curve,
+                curve_kind=curve_kind,
             )
         except Exception as e:  # noqa: BLE001 - figures are optional
             log.warning("figures failed: %s", e)
@@ -423,7 +556,8 @@ def _figures(
     run: RunStats,
     sigma: float | None,
     title: str,
-    deviance_curve: list[float] | None = None,
+    normalized_curve: list[float] | None = None,
+    curve_kind: str | None = None,
 ) -> dict[str, str]:
     show = (lambda a: a[..., 0]) if complex_data else (lambda a: a)  # real part
     out = {}
@@ -433,11 +567,17 @@ def _figures(
     out["panel_misfit"] = FIGURE_FILES["panel_misfit"]
     plot_residual_spectrum(workdir / FIGURE_FILES["residual_spectrum"], z, fit)
     out["residual_spectrum"] = FIGURE_FILES["residual_spectrum"]
-    if deviance_curve is not None:  # NOISE = "poisson": deviance per entry, noise floor 1
-        curve, floor = deviance_curve, POISSON_TAU**2
+    if normalized_curve is not None and curve_kind == "deviance":  # NOISE = "poisson"
+        curve, floor = normalized_curve, POISSON_TAU**2
         labels = {
             "loss_label": "mean Poisson deviance per fitted entry",
             "floor_label": "noise floor (deviance 1 per entry)",
+        }
+    elif normalized_curve is not None:  # a signal-dependent NOISE: mean (residual / σ)²
+        curve, floor = normalized_curve, WEIGHTED_TAU**2
+        labels = {
+            "loss_label": "mean (residual / σ)² per fitted entry",
+            "floor_label": "noise floor (1 per entry)",
         }
     else:
         curve, floor, labels = run.loss_curve, (sigma**2 if sigma else None), {}

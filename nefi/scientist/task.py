@@ -184,8 +184,16 @@ class HoldoutSpec:
             out = torch.broadcast_to(sel.view(view), shape).clone()
         return out & obs
 
-    def describe(self) -> str:
-        """One line for briefs and notebooks."""
+    def slice_indices(self, n: int) -> list[int]:
+        """Indices of the held-out slices along an axis of length ``n`` (``kind="slices"``)."""
+        if self.kind != "slices":
+            return []
+        off = self.every // 2 if self.offset is None else int(self.offset)
+        return [k for k in range(int(n)) if (k - off) % self.every == 0]
+
+    def describe(self, shape: Sequence[int] | None = None) -> str:
+        """One line for briefs and notebooks; with the data ``shape`` a slice hold-out names
+        its slices (``"whole slices along axis 0 ...: 20 of 120 (indices 3, 9, ..., 117)"``)."""
         if self.kind == "random" and self.fraction > 0:
             return (
                 f"{100 * self.fraction:.0f} % of the observed entries, drawn at random "
@@ -193,9 +201,18 @@ class HoldoutSpec:
             )
         if self.kind == "slices":
             off = self.every // 2 if self.offset is None else self.offset
+            rule = f"one in every {self.every} along axis {self.axis}, starting at {off}"
+            if shape is None or not len(shape):
+                return f"whole slices ({rule}) are held out of every fit"
+            n = int(tuple(shape)[self.axis % len(shape)])
+            idx = self.slice_indices(n)
+            if not idx:
+                return f"no slice is held out ({rule}; the data have {n} slices on that axis)"
+            head = [str(k) for k in (idx[:4] if len(idx) > 5 else idx)]
+            shown = ", ".join(head) + (f", …, {idx[-1]}" if len(idx) > 5 else "")
             return (
-                f"one slice in every {self.every} along axis {self.axis} (starting at {off}) is "
-                "held out of every fit"
+                f"whole slices along axis {self.axis} of the data are held out of every fit: "
+                f"{len(idx)} of {n} (indices {shown}; {rule})"
             )
         return "no entries are held out"
 
@@ -224,6 +241,13 @@ class TaskData:
         mask: 1/0 observed entries (broadcastable to ``y``), ``None`` = everything observed.
         noise_std: known noise standard deviation, ``None`` if it has to be estimated.
         known: constants the brief may refer to (pixel size, wavelength, view angles, …).
+        noise_model: the noise model of the instrument as its user would know it (a camera's
+            photon-transfer curve, a counting detector), in the ``NOISE`` syntax of model files
+            (:func:`~nefi.scientist.model_spec.parse_noise`): ``"poisson"``, ``"gaussian"`` or
+            ``{"kind": "affine", "a", "b"}`` / ``{"kind": "poisson_gaussian", "gain", "read"}``.
+            It is public: the task prompt passes it on as a hint, experiments use it for
+            ``NOISE = "auto"``, and the benchmark's predictive χ uses it. ``None`` (the default)
+            says nothing about the noise.
 
     Example::
 
@@ -234,6 +258,7 @@ class TaskData:
     mask: torch.Tensor | None = None
     noise_std: float | None = None
     known: dict[str, Any] = field(default_factory=dict)
+    noise_model: str | dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.y = _as_tensor(self.y)
@@ -252,6 +277,22 @@ class TaskData:
             if not (math.isfinite(self.noise_std) and self.noise_std > 0):
                 raise ConfigError(f"noise_std must be a positive number, got {self.noise_std}")
         self.known = dict(self.known or {})
+        if self.noise_model is not None:
+            from .model_spec import parse_noise
+
+            nm, errors = parse_noise(
+                dict(self.noise_model)
+                if isinstance(self.noise_model, Mapping)
+                else self.noise_model
+            )
+            if errors or nm in ("auto", "robust") or isinstance(nm, float):
+                raise ConfigError(
+                    "a task's noise_model is 'gaussian', 'poisson' or a signal-dependent model "
+                    '({"kind": "affine", "a", "b"} or {"kind": "poisson_gaussian", "gain", '
+                    f'"read"}}); a known constant σ goes to noise_std. Got {self.noise_model!r}'
+                    + (f" ({errors[0]})" if errors else "")
+                )
+            self.noise_model = nm
 
     def observed(self) -> torch.Tensor:
         """Boolean tensor of ``y.shape``: True on observed entries."""
@@ -399,10 +440,24 @@ class Task:
         """The agent-visible task: the same task without :attr:`hidden`."""
         return replace(self, hidden=None, meta=copy.deepcopy(self.meta))
 
+    @property
+    def real_data(self) -> bool:
+        """True for a recording of a real instrument (``meta["real_data"]``): nothing planted."""
+        return bool(self.meta.get("real_data", False))
+
     def summary(self) -> dict[str, Any]:
         """Agent-visible description (brief, shapes, noise, constants, hold-out, budget)."""
         y = self.data.y
         obs = self.observed_mask()
+        data: dict[str, Any] = {
+            "shape": list(y.shape),
+            "dtype": str(y.dtype).replace("torch.", ""),
+            "complex": bool(y.is_complex()),
+            "observed_fraction": float(obs.float().mean()),
+            "noise_std": self.data.noise_std,
+        }
+        if self.data.noise_model is not None:
+            data["noise_model"] = to_plain(self.data.noise_model)
         return {
             "name": self.name,
             "brief": self.brief,
@@ -411,22 +466,28 @@ class Task:
                 "shape": list(self.shape),
                 "extent": None if self.extent is None else [list(e) for e in self.extent],
             },
-            "data": {
-                "shape": list(y.shape),
-                "dtype": str(y.dtype).replace("torch.", ""),
-                "complex": bool(y.is_complex()),
-                "observed_fraction": float(obs.float().mean()),
-                "noise_std": self.data.noise_std,
-            },
+            "data": data,
             "known": to_plain(self.data.known),
-            "holdout": self.holdout.describe(),
+            "holdout": self.holdout.describe(tuple(y.shape)),
+            "holdout_kind": self.holdout.kind if self.holdout.active else "none",
             "budget": self.budget,
+            "real_data": self.real_data,
         }
 
     # ---- persistence ------------------------------------------------------------------------
     def to_yaml_dict(self) -> dict[str, Any]:
-        """The content of ``task.yaml``."""
+        """The content of ``task.yaml`` (``data.noise_model`` only when the task declares one)."""
         y = self.data.y
+        data: dict[str, Any] = {
+            "shape": list(y.shape),
+            "dtype": str(y.dtype).replace("torch.", ""),
+            "complex": bool(y.is_complex()),
+            "has_mask": self.data.mask is not None,
+            "noise_std": self.data.noise_std,
+            "known": to_plain(self.data.known),
+        }
+        if self.data.noise_model is not None:
+            data["noise_model"] = to_plain(self.data.noise_model)
         return {
             "format": TASK_FORMAT,
             "name": self.name,
@@ -436,14 +497,7 @@ class Task:
             "field_names": list(self.field_names),
             "holdout": self.holdout.to_dict(),
             "budget": self.budget,
-            "data": {
-                "shape": list(y.shape),
-                "dtype": str(y.dtype).replace("torch.", ""),
-                "complex": bool(y.is_complex()),
-                "has_mask": self.data.mask is not None,
-                "noise_std": self.data.noise_std,
-                "known": to_plain(self.data.known),
-            },
+            "data": data,
             "meta": to_plain(self.meta),
         }
 
@@ -510,7 +564,13 @@ class Task:
             y = torch.from_numpy(np.array(z["y"]))
             mask = torch.from_numpy(np.array(z["mask"])) if "mask" in z.files else None
         dmeta = dict(meta.get("data") or {})
-        data = TaskData(y, mask, dmeta.get("noise_std"), dict(dmeta.get("known") or {}))
+        data = TaskData(
+            y,
+            mask,
+            dmeta.get("noise_std"),
+            dict(dmeta.get("known") or {}),
+            dmeta.get("noise_model"),
+        )
         task = cls(
             name=meta["name"],
             brief=meta.get("brief", ""),
