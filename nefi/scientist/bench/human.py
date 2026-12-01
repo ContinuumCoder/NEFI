@@ -229,10 +229,11 @@ def _whole_slices(fit: torch.Tensor) -> list[int]:
 
 
 def _evidence_args(task: Task) -> dict[str, Any]:
-    """The masks and the data's own σ, exactly as the runner computes them."""
-    from ..runner import data_sigma
+    """The masks and the data's own noise reference (σ and, when the noise is not known, the
+    shared noise map), exactly as the runner computes them."""
+    from ..runner import data_noise
 
-    sigma, source, _, _ = data_sigma(task)
+    ref = data_noise(task)
     holding = task.holdout.active
     slice_axis = (
         int(task.holdout.axis) % task.data.y.ndim if task.holdout.kind == "slices" else None
@@ -240,11 +241,12 @@ def _evidence_args(task: Task) -> dict[str, Any]:
     return {
         "observed": task.observed_mask(),
         "holdout": task.holdout_mask(),
-        "sigma": sigma,
-        "sigma_source": source,
-        "sigma_data": sigma,
+        "sigma": ref.sigma,
+        "sigma_source": ref.source,
+        "sigma_data": ref.sigma,
         "holdout_kind": task.holdout.kind if holding else "none",
         "slice_axis": slice_axis if holding else None,
+        "shared_sigma": ref.map,
     }
 
 

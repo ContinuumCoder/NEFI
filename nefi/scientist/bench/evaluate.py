@@ -850,14 +850,15 @@ def _load_field(path: Path | None) -> np.ndarray | None:
 def reference_sigma(task: Any) -> np.ndarray | float:
     """The σ of the predictive χ, the same for every model of ``task``: the noise model the task
     declares (``task.data.noise_model``) evaluated on the data, else the task's known σ, else
-    the runner's estimate from all observed entries (:func:`~nefi.scientist.runner.data_sigma`).
+    the noise map of the data (:func:`~nefi.scientist.runner.data_noise`: σ per entry from the
+    local level, estimated from all observed entries), the reference every χ of the task uses.
 
     Example::
 
-        reference_sigma(task)          # 8.74 (counts) for a task without a declared model
+        reference_sigma(task)          # a per-entry map for a task without known noise
     """
     from ..evidence import noise_sigma
-    from ..runner import data_sigma
+    from ..runner import data_noise, data_sigma
 
     nm = task.data.noise_model
     y = task.data.y
@@ -867,6 +868,11 @@ def reference_sigma(task: Any) -> np.ndarray | float:
     if nm == "poisson":
         v = np.abs(y.double().numpy())
         return np.sqrt(np.maximum(v, max(1e-6, 1e-3 * float(v.mean()) if v.size else 1e-6)))
+    if task.data.noise_std is None and nm is None:
+        ref = data_noise(task)
+        if ref.map is not None and ref.per_entry:
+            return ref.map
+        return float(ref.sigma)
     return float(data_sigma(task)[0])
 
 

@@ -170,6 +170,9 @@ CONV_CALLS = (
     "filter2d",
     "blur",
     "avg_pool2d",
+    # the convolution blocks of nefi.scientist.mechanisms
+    "separable_gaussian_blur",
+    "scatter_kernel",
 )
 SATURATING_CALLS = (
     "tanh",
@@ -186,7 +189,7 @@ SATURATING_CALLS = (
     "minimum",
     "saturation",
 )
-EXP_CALLS = ("exp", "exp2", "expm1", "beerlambert")
+EXP_CALLS = ("exp", "exp2", "expm1", "beerlambert", "beer_lambert")  # incl. the mechanism block
 SIGMA_PATTERNS = (
     "sigma",
     "psf",
@@ -1397,10 +1400,12 @@ def thermal_psf(seed: int, size: str) -> TaskBundle:
             {
                 "id": "emissivity",
                 "truth": emissivity,
-                "accept": _accept([emissivity], 0.1),
+                # the heat equation is linear in the flash amplitude, so a model that fits the
+                # amplitude (stated: amp) instead of a gain holds the same factor
+                "accept": _accept([emissivity, emissivity * amp], 0.1),
                 "patterns": list(EMISSIVITY_PATTERNS),
                 "required": True,
-                "desc": "emissivity gain within 10 %",
+                "desc": "emissivity gain within 10 % (as a gain or as the fitted flash amplitude)",
             },
         ],
     }
@@ -2954,6 +2959,7 @@ def _ct_rubric() -> dict[str, Any]:
                 "an open-beam (incident) intensity, fitted or read off the data",
                 {"kind": "param_name", "patterns": list(_CT_OPEN_BEAM)},
                 {"kind": "constant", "patterns": list(_CT_OPEN_BEAM)},
+                {"kind": "call", "names": ["data_stat"]},  # read off the recording
             ),
             present(
                 "offset",
@@ -3021,10 +3027,13 @@ def forward(x, p):
 )
 
 _WALNUT_EXPERT = (
-    _FAN_OPERATOR
+    """from nefi.scientist.mechanisms import data_stat
+"""
+    + _FAN_OPERATOR
     + """
-# open-beam level of every projection: the mean of its $k outer bins at both detector ends
-I0_PER_VIEW = $i0
+# open-beam level of every projection: the mean of its $k outer bins at both detector ends,
+# read off the recording the model runs on (it follows a second scan)
+I0_PER_VIEW = data_stat("mean", per=0, axis=1, edges=$k)
 
 PARAMS = {
     "det_shift_mm": {"init": 0.0, "min": -1.5, "max": 1.5},
@@ -3041,7 +3050,7 @@ REPRESENTATION = "neural"
     + """
 
 def forward(x, p):
-    i0 = torch.tensor(I0_PER_VIEW, device=x.device, dtype=x.dtype)[:, None]
+    i0 = I0_PER_VIEW.to(x.device, x.dtype)[:, None]
     u = torch.linspace(-1.0, 1.0, $n_det, device=x.device, dtype=x.dtype)[None, :]
     open_beam = i0 * (1.0 + p["flat_slope"] * u)  # flat-field gradient across the detector
     line = FANBEAM({"mu": x}, det_shift=p["det_shift_mm"])
@@ -3341,7 +3350,6 @@ def walnut_task_from_arrays(
         "fan-beam geometry with a fitted detector shift (centre of rotation); weak TV prior.",
         _WALNUT_EXPERT,
         k=str(k),
-        i0=_tuple_lines(i0),
         **v["src"],
     )
     dataset = (

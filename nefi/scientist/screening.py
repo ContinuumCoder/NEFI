@@ -21,6 +21,9 @@ name or prefix)::
     gain_offset        prediction·g + o
     poly2, poly3       response polynomial of the prediction (bounded_polynomial + affine_response)
     slices_axis{a}     a gain and an offset per slice along axis a (per view / frame / row / bin)
+    border_axis{a}     every slice along a rescaled by data / prediction over its border along
+                       the last other axis (first and last 5 %, at least 2 entries; held-out
+                       slices by their own border): a per-slice level read off with data_stat
     drift_poly         gain and offset drifting along the slice axis, Legendre degree 3
     drift_fourier      the same with cos/sin terms of order 2 (the angle of a full turn)
     blur, blur_last    separable Gaussian blur over the image axes / along the last axis (a
@@ -72,6 +75,10 @@ BLUR_WIDTHS: tuple[float, ...] = (0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
 SCATTER_FRACTIONS: tuple[float, ...] = (1 / 16, 1 / 8, 1 / 4)
 #: decay lengths (slices) of the lag candidate
 LAG_TAUS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)
+#: border of the border-level candidate: this fraction of the other axis at each end, and at
+#: least BORDER_MIN entries
+BORDER_FRACTION = 0.05
+BORDER_MIN = 2
 DRIFT_POLY_DEGREE = 3
 DRIFT_FOURIER_TERMS = 4  # cos/sin of orders 1 and 2
 #: slices listed one by one in a per-slice summary
@@ -93,6 +100,8 @@ CANDIDATES: dict[str, str] = {
     "poly2": "response polynomial of degree 2 in the prediction",
     "poly3": "response polynomial of degree 3 in the prediction",
     "slices_axis": "a gain and an offset per slice along one axis",
+    "border_axis": "every slice along one axis rescaled by data / prediction over its border "
+    "along the last other axis (models with data_stat('mean', per=a, axis=b, edges=k))",
     "drift_poly": "gain and offset drifting along the slice axis (Legendre, degree 3)",
     "drift_fourier": "gain and offset drifting along the slice axis (cos/sin, orders 1-2)",
     "blur": "separable Gaussian blur of the prediction over the image axes",
@@ -221,6 +230,7 @@ class _Correction:
     coefficients: dict[str, Any]
     summary: str = ""
     detail: dict[str, Any] = field(default_factory=dict)
+    description: str = ""  # replaces the family's line of CANDIDATES
 
 
 def _lsq(d: _Data, cols: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
@@ -353,6 +363,67 @@ def _slices(d: _Data, axis: int) -> _Correction:
     text = ", ".join(parts) or "no fitted slices"
     k = 2 * int(full.sum()) + int(only.sum())
     return _Correction(f"slices_axis{axis}", k, corr, coeffs, text)
+
+
+def _border(d: _Data, axis: int, other: int) -> _Correction | None:
+    """Every slice along ``axis`` rescaled by data / prediction, both averaged over the border
+    of the slice: the first and last :data:`BORDER_FRACTION` of ``other`` (at least
+    :data:`BORDER_MIN` entries each side), observed entries only, held-out ones included — the
+    rule of ``data_stat``, so a held-out slice is rescaled by its own border. Plus a global
+    offset fitted on the fitted entries."""
+    n_o = d.shape[other]
+    k = max(BORDER_MIN, int(math.ceil(BORDER_FRACTION * n_o)))
+    if 2 * k >= n_o:
+        return None
+    line = np.zeros(n_o, bool)
+    line[:k] = True
+    line[n_o - k :] = True
+    use = np.broadcast_to(line.reshape(_view(n_o, other, d.ndim)), d.shape) & (d.fit | d.hold)
+    rest = tuple(i for i in range(d.ndim) if i != axis)
+    cnt = use.sum(rest)
+    sy = np.where(use, d.y, 0.0).sum(rest)
+    sp = np.where(use, d.p, 0.0).sum(rest)
+    scale = float(np.max(np.abs(d.p[d.fit]))) if d.fit.any() else 0.0
+    ok = (cnt > 0) & (np.abs(sp) > 1e-9 * max(scale, 1e-300) * np.maximum(cnt, 1))
+    if not ok.any():
+        return None
+    ratio = np.ones(d.shape[axis])
+    ratio[ok] = sy[ok] / sp[ok]
+    corr = d.p * (ratio.reshape(_view(ratio.size, axis, d.ndim)) - 1.0)
+    wf = d.w * d.fit
+    offset = float(np.sum(wf * (d.r - corr)) / np.sum(wf)) if wf.sum() > 0 else 0.0
+    corr = corr + offset
+    call = f"data_stat('mean', per={axis}, axis={other}, edges={k})"
+    coeffs: dict[str, Any] = {
+        "axis": axis,
+        "border_axis": other,
+        "edges": k,
+        "ratio": _summary(ratio[ok]),
+        "offset": offset,
+        "call": call,
+    }
+    if (~ok).any():
+        coeffs["no_border_signal"] = int((~ok).sum())
+    text = (
+        f"per-slice scale data / prediction over the border ({k} entries at each end of axis "
+        f"{other}): {ratio[ok].min():.4g}…{ratio[ok].max():.4g} (std {ratio[ok].std():.2g})"
+    )
+    return _Correction(
+        f"border_axis{axis}",
+        2,
+        corr,
+        coeffs,
+        text,
+        {
+            "model": f"a per-slice level read off the data, {call}, in place of a fitted "
+            "or parametrized one (e.g. the open beam of every projection)"
+        },
+        description=(
+            f"every slice along axis {axis} rescaled by the ratio of the data's mean to the "
+            f"prediction's mean over its first and last {k} entries along axis {other}; models "
+            f"with {call}"
+        ),
+    )
 
 
 def _drift(d: _Data, basis: str) -> _Correction:
@@ -833,6 +904,13 @@ def _families(d: _Data) -> dict[str, Callable[[], _Correction | None]]:
         n = d.shape[a]
         if 2 <= n <= MAX_SLICES and n_fit >= 4 * n:
             fam[f"slices_axis{a}"] = lambda a=a: _slices(d, a)
+    for a in range(d.ndim):
+        if not 2 <= d.shape[a] <= MAX_SLICES:
+            continue
+        # the border along the last other axis long enough (the detector of projections)
+        others = [b for b in range(d.ndim) if b != a and d.shape[b] >= max(MIN_AXIS, 8)]
+        if others:
+            fam[f"border_axis{a}"] = lambda a=a, b=others[-1]: _border(d, a, b)
     if d.slice_axis is not None and d.shape[d.slice_axis] >= MIN_AXIS:
         fam["drift_poly"] = lambda: _drift(d, "poly")
         fam["drift_fourier"] = lambda: _drift(d, "fourier")
@@ -946,7 +1024,8 @@ def screen(
         se = holdout_noise(c.k, n_fit, n_hold, chi_hold) if rh is not None else None
         row: dict[str, Any] = {
             "name": c.name,
-            "description": CANDIDATES.get(c.name, CANDIDATES.get(c.name.rstrip("0123456789"), "")),
+            "description": c.description
+            or CANDIDATES.get(c.name, CANDIDATES.get(c.name.rstrip("0123456789"), "")),
             "n_coef": c.k,
             "removed_fit": rf,
             "removed_holdout": rh,

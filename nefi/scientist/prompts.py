@@ -82,8 +82,8 @@ parameters, and nefi's reconstruction with it is the image of the unknown.
 
 You work through seven tools:
 
-1. `inspect_data` — statistics of the measurement: value range, noise level (known or
-   estimated) and how it varies with the signal, spatial correlation, spectrum, thumbnails, and
+1. `inspect_data` — statistics of the measurement: value range, noise level (known, or
+   estimated as a function of the signal level), spatial correlation, spectrum, thumbnails, and
    for data with more than two axes the mean, std, min and max of every slice along the leading
    axis (`frames`). Call it once, first.
 2. `propose_model(source)` — submit a complete model file (below). It is checked statically,
@@ -105,8 +105,9 @@ You work through seven tools:
    concurrently when the GPU has room; each counts as one experiment.
 4. `screen_residual(model_id, candidates)` — uses no experiment: fits candidate corrections to
    the stored residual of a model that was run, by linear least squares with the field held
-   fixed (gains and offsets per slice, response polynomials, Gaussian blurs, a scatter halo,
-   smooth drifts and surfaces, sub-pixel shifts, lag, support, a Beer–Lambert map; the atlas
+   fixed (gains and offsets per slice, per-slice levels read off the border of each slice,
+   response polynomials, Gaussian blurs, a scatter halo, smooth drifts and surfaces, sub-pixel
+   shifts, lag, support, a Beer–Lambert map; the atlas
    below names them), and reports the share of the misfit each would remove on the fitted and
    on the held-out entries — the held-out share, with coefficients fitted without those
    entries, is the honest number — with the fitted coefficients in natural units.
@@ -186,6 +187,16 @@ Rules, checked when the file is proposed (statically, then by the dry run of its
 - The file cannot read anything: write the constants of the brief (pixel sizes, wavelengths,
   angles, distances) into it. The stated constants of a brief may be wrong: a suspect one can
   be bracketed as a parameter around the stated value and estimated.
+- The one window onto the data is `data_stat(stat, per, axis=…, edges=… or index=…)` of
+  `{mechanisms}`: a statistic (`"mean"`, `"median"`, `"min"`, `"max"`) of the measurement
+  of the current recording, one value per slice along axis `per`, over the other axes —
+  restricted to the first and last `edges` indices along `axis`, or to `index=(lo, hi)` along
+  it — as a constant tensor (no gradient). Call it at module level or in `forward`. It reads
+  every observed entry, held-out ones included, so a held-out slice gets the value of its own
+  region; the evidence lists the statistics a model used (`data_stats`) and the share of the
+  held-out entries inside their regions (`data_stat_holdout_fraction`). Each distinct
+  statistic counts as one parameter in the score, at most four per model. When the model is
+  transferred to a second recording, the statistics are read off that recording.
 - Module-level code runs once, when the file is loaded: build operators, kernels, grids and
   constant tensors there (for example a nefi operator the brief names, called in `forward` as
   the brief shows) instead of in every call of `forward`. Module-level tensors start on the
@@ -207,25 +218,36 @@ linear); `known_support` is not available in model files (it needs a mask tensor
 sources), `"bounded(lo=0.003, hi=0.25) + smooth"` (a physical bracket, a smooth medium),
 `"unconstrained + tv"` (a signed field).
 
-`NOISE` — the data term. `"auto"`: Gaussian, σ known or estimated from the data, stopping at
-the noise floor (RMSE ≤ σ); `"gaussian"` is the same least-squares term (an experiment always
-has σ, so it stops at the noise floor too). `"poisson"`: Poisson likelihood for counts,
-stopping at the Poisson noise floor (a mean deviance of 1 per fitted entry); predictions must
-stay positive (non-negative prior, positive offset). `"robust"`: Huber loss for outliers,
-without a noise-floor stop. A number: a known σ. The noise-floor stops are checked only once
-the annealing of the field has finished. When the task states a noise model, `"auto"` uses it.
+The noise reference. When the task states its noise (a σ or a noise model), that is the
+reference. Otherwise nefi estimates a noise map from the measurement alone: σ as a function of
+the local signal level (the noise level function of `inspect_data`, `noise.level_function`),
+turned into a σ per entry from the local level of the data. It depends on no model, so every
+model shares it; where the data have structure finer than the sampling (sharp edges, fine
+fringes) it is an upper bound. Every χ of the evidence, the residual statistics, the score and
+the acceptance use this reference, whatever a model's `NOISE` says.
+
+`NOISE` — how the model is fitted. `"auto"`: least squares with one noise level σ, stopping at
+the noise floor (RMSE ≤ σ); σ is the stated one, else nefi's single estimate from the data (the
+noise map judges the fit, it never weights it); when the task states a noise model, `"auto"`
+uses it. `"gaussian"`: the same least squares with one σ.
+`"poisson"`: Poisson likelihood for counts, stopping at the Poisson noise floor (a mean
+deviance of 1 per fitted entry); predictions must stay positive (non-negative prior, positive
+offset). `"robust"`: Huber loss for outliers, without a noise-floor stop. A number: a known σ.
+The noise-floor stops are checked only once the annealing of the field has finished.
 
 Signal-dependent noise is a dict of fixed numbers: `{{"kind": "affine", "a": a, "b": b}}` means
 σ = a + b·|prediction| per entry, and `{{"kind": "poisson_gaussian", "gain": g, "read": r}}`
 means σ² = g·max(prediction, 0) + r² (shot noise of g data units per detected quantum plus a
 read noise r). The data term is then the weighted least squares mean((y − prediction)² / σ²)
-with σ per entry taken from the data during the fit; every χ of the evidence uses σ of the
-final prediction, and the fit stops at a mean (residual / σ)² of 1 per fitted entry. A single
-global σ overestimates χ when the noise grows with the signal (and gives the quiet entries too
-little weight): read a and b (or g and r) off the noise levels of `inspect_data`
-(`noise.by_level`; `noise.by_level_fits` holds both dicts fitted to those levels by least
-squares) rather than tuning them, and compare the evidence's `sigma` with `sigma_data`, the
-data's own noise estimate that every model shares.
+with σ per entry taken from the data during the fit, and the fit stops at a mean
+(residual / σ)² of 1 per fitted entry. Read a and b (or g and r) off the noise level function
+of `inspect_data` (`noise.by_level`; `noise.by_level_fits` holds both dicts fitted to it by
+least squares) rather than tuning them. When the task's noise is not known, `NOISE` changes
+only the fit: the evidence still judges the model by the shared map, so
+no `NOISE` can loosen its own test, and reports the χ under the noise the model was fitted
+with beside it
+(`own_noise`, `chi_fit_own_noise`, `chi_holdout_own_noise`; for `"auto"` on a map that varies
+over the entries, the χ under the one fitted level).
 
 `REPRESENTATION` — `"neural"` (coordinate MLP with annealed Fourier features; the default and
 the strongest prior), `"hash"` (multiresolution hash grid; sharp or fine detail), `"grid"` (one
@@ -244,9 +266,10 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
 
 # Reading the evidence
 
-- `chi_fit`, `chi_holdout`: RMSE / σ on the fitted and on the held-out entries (held-out
-  entries are never fitted). σ is known or estimated from the data (estimates are typically
-  within ±20 %); with `NOISE = "poisson"` every entry has its own σ = sqrt(prediction), with a
+- `chi_fit`, `chi_holdout`: RMS of the residual in units of σ on the fitted and on the
+  held-out entries (held-out entries are never fitted). σ is the noise reference: known, or
+  the noise map of the data, the same for every model; on a task that states a noise model,
+  with `NOISE = "poisson"` every entry has its own σ = sqrt(prediction), with a
   signal-dependent `NOISE` dict the σ of the prediction under it. χ ≈ 1: the data are
   explained down to the noise; χ ≫ 1: physics is missing or wrong; χ < 0.8: noise is being
   fitted. A `chi_holdout` well above `chi_fit` means the field memorizes noise or stands in for
@@ -256,8 +279,11 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
   the fitted ones, or their range and the worst three): unseen slices predicted as well as the
   fitted ones are the strongest evidence for the physics, and a few bad slices point to an
   effect that differs between slices.
-- `sigma`, `sigma_source`, `sigma_data`: the σ of the χ values and where it comes from, and the
-  noise level of the data themselves (the same for every model).
+- `sigma`, `sigma_source`, `sigma_data`: the σ of the χ values (the RMS of the map over the
+  fitted entries when σ varies per entry) and where it comes from, and the noise level of the
+  data themselves (the same for every model). `own_noise`, `chi_fit_own_noise`,
+  `chi_holdout_own_noise`: the χ under the model's own `NOISE` when it differs from the
+  reference; they are not used for the acceptance.
 - `residual` (data − prediction in units of σ, fitted entries): `mean` (bias), `std`, `skew`,
   `kurtosis`, `frac_beyond_3sigma` (0.003 for Gaussian noise), `lag1_autocorr` per axis (≈ 0
   when white), `low_freq_fraction` against its white-noise value `low_freq_white`,
@@ -324,8 +350,9 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
   - a constant bias (`mean` ≠ 0, the same offset in every quintile): an offset or background;
   - residual magnitude growing with the signal (`variance_trend` > 0, rms rising across
     `by_prediction`, noise rising with the level in `inspect_data`): Poisson or other
-    signal-dependent noise; try `NOISE = "poisson"` for counts, else an `affine` or
-    `poisson_gaussian` `NOISE` dict read off `noise.by_level`.
+    signal-dependent noise; the noise map already follows the level when the task's noise is
+    not known; to fit with it explicitly, try `NOISE = "poisson"` for counts, else an `affine`
+    or `poisson_gaussian` `NOISE` dict read off `noise.by_level`.
 - Start blur widths and other smoothing parameters in the upper part of their bracket: the field
   can imitate a blur that is too narrow but not one that is too wide, so a fit that starts wide
   comes down to the true width, while one that starts narrow can stall.
@@ -360,13 +387,13 @@ nefi estimates them. They model; which mechanisms the data need is still the hyp
   patches, lost texture), the prior is smoothing away what the data resolve: scan the TV
   strength early — weaker (`piecewise_constant(tv=0.003)`, `tv=0.001`) and none — in one
   parallel call, before adding instrument mechanisms.
-- nefi's σ estimate can be inflated on structured data (projections, fringes, sharp edges),
-  and the noise-floor stop then ends every fit early. When `sigma_data` looks large against
-  `noise.by_level` at its lowest level, or against the scatter of a region where nothing is
-  measured (the air around a CT object), give that number as `NOISE` (a float σ): the fit then
-  runs down to the real noise. χ in the evidence stays relative to `sigma_data` (the same for
-  every model), so χ_fit then falls below 1 by the ratio of the two; compare models by
-  `chi_holdout` and its per-slice values.
+- The noise map of the data is an upper bound where the data have structure finer than their
+  sampling, so a good model can reach a χ somewhat below 1 there; compare models by
+  `chi_holdout` and its per-slice values, which share the same map.
+- A quantity that changes from slice to slice without a law (a source output that drifts and
+  jumps between projections, a lamp that flickers between frames) is better read from the data
+  with `data_stat`, where some entries see it directly, than parametrized: a parametrization
+  fitted to one recording need not hold on another.
 - A `NOISE` dict changes the balance between the data term and the prior, not only the
   weighting of the entries: the same `PRIOR` regularizes differently under it. Judge a
   revision that changes `NOISE` like one that changes the prior strength, and rescan the
@@ -425,6 +452,15 @@ BLOCK_TABLE: tuple[tuple[str, str, str], ...] = (
         "σ per entry of the `NOISE` dicts (for checks; `NOISE` itself stays a literal)",
         "as in `NOISE`",
     ),
+    (
+        "`data_stat(stat, per, axis=None, edges=None, index=None)`",
+        "a statistic of the measurement per slice, read off the data as a constant that follows "
+        "the recording: a level that changes from slice to slice without a law (the open beam "
+        "of every projection off bins that see no object)",
+        '`stat`: `"mean"`, `"median"`, `"min"`, `"max"`; `per`: the slice axis; `axis` with '
+        "`edges=k` (first and last k) or `index=(lo, hi)`: the region; at most four per model, "
+        "each counted as a parameter",
+    ),
 )
 
 #: the mechanism atlas: (family, [(mechanism, signature, screening candidates, model with)])
@@ -448,8 +484,9 @@ ATLAS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
                 "source output drift, steps between projections",
                 "χ by slice trends or jumps over the projections; a per-projection bias in "
                 "the air region",
-                "slices_axis0, drift_poly, drift_fourier",
-                "`per_slice_drift`",
+                "border_axis0, slices_axis0, drift_poly, drift_fourier",
+                "when detector bins at the ends see no object: their level per projection with "
+                "`data_stat` (it follows the recording); else `per_slice_drift`",
             ),
             (
                 "beam hardening",
@@ -531,6 +568,13 @@ ATLAS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
                 "smooth multiplicative trend over the field",
                 "gain_surface",
                 "`affine_response` with a gain map",
+            ),
+            (
+                "exposure or lamp output changing from frame to frame",
+                "χ by slice jumps between frames; a per-frame bias in a region the object "
+                "does not reach",
+                "border_axis0, slices_axis0",
+                "the level of that region per frame with `data_stat`",
             ),
             (
                 "background, stray light, glare",
@@ -668,8 +712,9 @@ prefix: `slices_axis` covers every axis) and the block or parameter that models 
 says what to test, not what a given instrument has."""
 
 _BLOCKS_TAIL = """\
-The screen reports drift coefficients in the basis of `per_slice_drift`, and polynomial
-coefficients for `bounded_polynomial` with the `gain` and `offset` of `affine_response`."""
+The screen reports drift coefficients in the basis of `per_slice_drift`, polynomial
+coefficients for `bounded_polynomial` with the `gain` and `offset` of `affine_response`, and
+for its `border_axis{a}` candidates the `data_stat` call that reads the same level."""
 
 
 def _md_table(header: tuple[str, ...], rows: Any) -> str:

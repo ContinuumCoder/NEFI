@@ -159,14 +159,18 @@ def _predict(source: str, x: torch.Tensor) -> torch.Tensor:
 
 
 def test_reference_models_and_the_recorded_mechanisms(walnut_bundle, lotus_bundle):
+    from nefi.scientist import data_context
+
     wb, mu = walnut_bundle
     lb, _ = lotus_bundle
     for b in (wb, lb):
         for src in (b.literal_source, b.oracle_source):
-            assert tuple(_predict(src, b.gt).shape) == tuple(b.y.shape)
+            with data_context.recording(b.y):  # the walnut reference reads I0 off the data
+                assert tuple(_predict(src, b.gt).shape) == tuple(b.y.shape)
         assert check_rubric(b.rubric, b.literal_source, {})["mechanism"] == "missing"
     # the walnut expert reproduces the synthetic readings (Beer-Lambert, I0 off the outer bins)
-    pred = _predict(wb.oracle_source, mu.reshape(16, 2, 16, 2).mean((1, 3)))
+    with data_context.recording(wb.y):
+        pred = _predict(wb.oracle_source, mu.reshape(16, 2, 16, 2).mean((1, 3)))
     assert float((pred - wb.y).norm() / wb.y.norm()) < 0.03
 
     def present(rubric, src):

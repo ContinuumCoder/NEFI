@@ -10,7 +10,10 @@ observed entries is held out of the fit. :func:`compute_evidence` then measures
   read²)``, :func:`noise_sigma`), and ``sigma_data``, the noise level of the data themselves
   (known or estimated, the same for every model) for comparison; with a hold-out of whole
   slices (projections, frames) also χ of every slice along that axis (``chi_slices``), so
-  ``chi_holdout`` measures the prediction of slices the fit never saw;
+  ``chi_holdout`` measures the prediction of slices the fit never saw. On a task whose noise is
+  not known every χ, the residual statistics, the score and the acceptance use the shared noise
+  map of the data instead (``shared_sigma``; :mod:`nefi.scientist.noise`), and the χ under the
+  model's own ``NOISE`` is reported beside it (``chi_*_own_noise``);
 * **residual structure** (:class:`ResidualStats`, residual ``r = y − prediction`` in units of
   ``σ`` on the fitted entries) — moments, lag-1 autocorrelation along every axis, the energy
   fraction below a quarter of the Nyquist frequency relative to white noise, the correlation
@@ -154,6 +157,11 @@ def sigma_map(
         rep = float(np.sqrt(np.mean(s[fit_m] ** 2))) if fit_m.any() else float(np.mean(s))
         return s, rep, _noise_text(params)
     return np.full(pr.shape, float(sigma)), float(sigma), None
+
+
+def noise_label_text(noise_model: str | float, sigma: float) -> str:
+    """A model's own constant-σ noise in words (``"gaussian (σ = 2.5)"``)."""
+    return f"{noise_model} (σ = {float(sigma):.4g})"
 
 
 def slice_chi(
@@ -507,6 +515,15 @@ class EvidencePacket:
     observed entries: the same for every model). With a hold-out of whole slices
     (``holdout_kind = "slices"``) ``slice_axis`` names the axis and ``chi_slices`` lists, for
     every slice along it, ``{"index", "held_out", "n", "chi", "rmse"}``.
+
+    On a task whose noise is not known, every χ, the residual statistics, the score and the
+    acceptance use the shared noise map of the data (:mod:`nefi.scientist.noise`); when the
+    model's own ``NOISE`` differs from it, ``own_noise`` names it and ``sigma_own_noise``,
+    ``chi_fit_own_noise`` and ``chi_holdout_own_noise`` are the χ values under it (what the
+    model was fitted with; never used for acceptance). ``data_stats`` lists the statistics of
+    the recording the model read (``data_stat``: ``{stat, per, axis, edges, index, call}``;
+    each counts in ``n_params``) and ``data_stat_holdout_fraction`` the share of the held-out
+    entries inside their regions.
     """
 
     model_id: str
@@ -538,6 +555,12 @@ class EvidencePacket:
     holdout_kind: str = ""
     slice_axis: int | None = None
     chi_slices: list[dict[str, Any]] = dc_field(default_factory=list)
+    own_noise: str | None = None
+    sigma_own_noise: float | None = None
+    chi_fit_own_noise: float | None = None
+    chi_holdout_own_noise: float | None = None
+    data_stats: list[dict[str, Any]] = dc_field(default_factory=list)
+    data_stat_holdout_fraction: float | None = None
 
     @property
     def structure(self) -> float:
@@ -629,12 +652,16 @@ class EvidencePacket:
         if self.sigma_data is not None:
             v["sigma_data"] = _round(self.sigma_data)
         v.update(n_fit=self.n_fit, rmse_fit=_round(self.rmse_fit), chi_fit=_round(self.chi_fit))
+        if self.own_noise is not None:
+            v.update(own_noise=self.own_noise, chi_fit_own_noise=_round(self.chi_fit_own_noise))
         if full:
             v.update(
                 n_holdout=self.n_holdout,
                 rmse_holdout=_round(self.rmse_holdout),
                 chi_holdout=_round(self.chi_holdout),
             )
+            if self.own_noise is not None:
+                v["chi_holdout_own_noise"] = _round(self.chi_holdout_own_noise)
             slices = self.slice_view()
             if slices is not None:
                 v["chi_by_slice"] = slices
@@ -650,6 +677,10 @@ class EvidencePacket:
             n_params=self.n_params,
             field=_round(asdict(self.field)) if self.field else None,
         )
+        if self.data_stats:
+            v["data_stats"] = [str(s.get("call")) for s in self.data_stats]
+            if full and self.data_stat_holdout_fraction is not None:
+                v["data_stat_holdout_fraction"] = _round(self.data_stat_holdout_fraction)
         if self.run is not None:
             curve = self.run.loss_curve
             idx = sorted(set(np.linspace(0, len(curve) - 1, min(len(curve), 8)).astype(int)))
@@ -828,8 +859,20 @@ def compute_evidence(
     sigma_data: float | None = None,
     holdout_kind: str = "",
     slice_axis: int | None = None,
+    shared_sigma: Any = None,
+    shared_source: str | None = None,
+    report_own: bool = False,
+    data_stats: Sequence[Mapping[str, Any]] | None = None,
+    data_stat_holdout_fraction: float | None = None,
 ) -> EvidencePacket:
     """Build the packet of one experiment from data, prediction and masks.
+
+    With ``shared_sigma`` (the per-entry noise map of a task whose noise is not known, the same
+    for every model: :func:`nefi.scientist.runner.data_noise`) every χ, the per-slice χ, the
+    residual statistics, the score and the acceptance use that map, and the packet's ``sigma``
+    is its RMS over the fitted entries (``sigma_source``: ``shared_source``). ``report_own``
+    then adds the χ values under the model's own noise (``noise_model``, ``noise_params``,
+    ``sigma``) as ``chi_fit_own_noise`` / ``chi_holdout_own_noise``.
 
     Args:
         model_id: model id.
@@ -844,6 +887,11 @@ def compute_evidence(
         sigma_data: the data's own noise level (default ``sigma``), reported for comparison.
         holdout_kind: ``"random"`` / ``"slices"`` (recorded).
         slice_axis: axis of a whole-slice hold-out: adds χ per slice (``chi_slices``).
+        shared_sigma: the shared noise map (data-shaped; ``None``: the model's noise decides).
+        shared_source: ``sigma_source`` of the shared map.
+        report_own: with ``shared_sigma``, also report χ under the model's own noise.
+        data_stats, data_stat_holdout_fraction: the statistics of the recording the model read
+            and the share of the held-out entries inside their regions (recorded).
         params, param_sensitivity, params_at_bound, field, run, n_params, figures, recon: the
             remaining packet fields.
 
@@ -873,6 +921,8 @@ def compute_evidence(
         sigma_data=_f(sigma if sigma_data is None else sigma_data),
         holdout_kind=str(holdout_kind or ""),
         slice_axis=None if slice_axis is None else int(slice_axis) % max(1, y_.ndim),
+        data_stats=[dict(s) for s in (data_stats or [])],
+        data_stat_holdout_fraction=_f(data_stat_holdout_fraction),
     )
     if pr.shape != y_.shape:
         p = EvidencePacket.failure(
@@ -895,14 +945,25 @@ def compute_evidence(
     )
     sigma_source = source or sigma_source
 
-    def misfit(mask: np.ndarray) -> tuple[float | None, float | None]:
+    def misfit(mask: np.ndarray, s: np.ndarray) -> tuple[float | None, float | None]:
         if not mask.any():
             return None, None
         rm = r[mask]
-        return float(np.sqrt(np.mean(rm**2))), float(np.sqrt(np.mean((rm / s_map[mask]) ** 2)))
+        return float(np.sqrt(np.mean(rm**2))), float(np.sqrt(np.mean((rm / s[mask]) ** 2)))
 
-    rmse_fit, chi_fit = misfit(fit)
-    rmse_hold, chi_hold = misfit(hold)
+    if shared_sigma is not None:
+        shared = np.broadcast_to(_np64(shared_sigma), y_.shape)
+        if report_own:  # the χ under the model's own noise, before the shared map replaces it
+            base["own_noise"] = sigma_source if source else noise_label_text(noise_model, sigma)
+            base["sigma_own_noise"] = _f(sigma_rep)
+            base["chi_fit_own_noise"] = misfit(fit, s_map)[1]
+            base["chi_holdout_own_noise"] = misfit(hold, s_map)[1]
+        s_map = shared
+        sel = fit if fit.any() else obs
+        sigma_rep = float(np.sqrt(np.mean(shared[sel] ** 2))) if sel.any() else math.nan
+        sigma_source = shared_source or sigma_source
+    rmse_fit, chi_fit = misfit(fit, s_map)
+    rmse_hold, chi_hold = misfit(hold, s_map)
     res = residual_stats(r, fit, sigma=s_map, prediction=pr)
     if base["slice_axis"] is not None:
         base["chi_slices"] = slice_chi(r, s_map, obs, hold, base["slice_axis"])

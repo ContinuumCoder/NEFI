@@ -111,22 +111,37 @@ def test_affine_noise_weights_the_fit_and_chi(tmp_path):
     packet, work = _run(task, _model(json.dumps(AFFINE)), tmp_path)
     assert packet.ok and packet.noise_model == "affine"
     assert packet.noise_params == {"a": 0.5, "b": 0.02}
-    assert packet.sigma_source.startswith("affine σ = a + b·|prediction|")
     assert "weighted least squares" in packet.run.decisions["noise"]
     assert "weighted discrepancy stop" in packet.run.decisions["curriculum"]
-    # χ uses σ of the prediction; the data's own σ is reported alongside
-    assert packet.sigma_data == pytest.approx(data_sigma(task)[0])
+    # the task's noise is not known: χ uses the shared reference of the data (too few entries
+    # for a noise level function: nefi's global σ), the χ under the model's NOISE is beside it
+    sigma = data_sigma(task)[0]
+    assert packet.sigma_data == pytest.approx(sigma) and packet.sigma == pytest.approx(sigma)
+    assert packet.own_noise.startswith("affine σ = a + b·|prediction|")
     with np.load(work / "recon.npz") as z:
         pred, data, fit = z["prediction"], z["data"], z["fit"].astype(bool)
-        assert z["sigma_map"].shape == data.shape and str(z["noise_model"]) == "affine"
+        assert str(z["noise_model"]) == "affine"
         assert json.loads(str(z["noise_params"])) == {"a": 0.5, "b": 0.02}
+    assert packet.chi_fit == pytest.approx(
+        float(np.sqrt(np.mean((data - pred)[fit] ** 2))) / sigma, rel=1e-6
+    )
     s = AFFINE["a"] + AFFINE["b"] * np.abs(pred)
     chi = float(np.sqrt(np.mean(((data - pred) / s)[fit] ** 2)))
-    assert packet.chi_fit == pytest.approx(chi, rel=1e-6)
-    # a free grid reaches the weighted noise floor and stops there
-    assert packet.run.stop == ["discrepancy"] and packet.chi_fit <= 1.0 + 1e-6
+    assert packet.chi_fit_own_noise == pytest.approx(chi, rel=1e-6)
+    # a free grid reaches the weighted noise floor of its own NOISE and stops there
+    assert packet.run.stop == ["discrepancy"] and packet.chi_fit_own_noise <= 1.0 + 1e-6
     view = packet.agent_view()
     assert view["noise_params"] == {"a": 0.5, "b": 0.02} and "sigma_data" in view
+    assert view["chi_fit_own_noise"] == pytest.approx(chi, rel=1e-3)
+    # with the noise stated by the task, χ is under that noise model, as before
+    declared = _affine_task(noise_model=AFFINE)
+    p2, w2 = _run(declared, _model('"auto"'), tmp_path, name="declared")
+    assert p2.own_noise is None and p2.sigma_source.startswith("affine σ = a + b·|prediction|")
+    with np.load(w2 / "recon.npz") as z:
+        pred, data, fit = z["prediction"], z["data"], z["fit"].astype(bool)
+        assert z["sigma_map"].shape == data.shape
+    s = AFFINE["a"] + AFFINE["b"] * np.abs(pred)
+    assert p2.chi_fit == pytest.approx(float(np.sqrt(np.mean(((data - pred) / s)[fit] ** 2))))
 
 
 def test_weight_data_term_is_worth_one_at_the_start():
@@ -173,7 +188,8 @@ def test_cheat_sheet_documents_the_noise_models():
     text = system_prompt()
     assert '{"kind": "affine", "a": a, "b": b}' in text
     assert '{"kind": "poisson_gaussian", "gain": g, "read": r}' in text
-    assert "A single\nglobal σ overestimates χ when the noise grows with the signal" in text
+    assert "σ as a function of\nthe local signal level" in text  # the shared noise map
+    assert "no `NOISE` can loosen its own test" in text
     assert "`chi_by_slice`" in text and "`sigma_data`" in text
 
 

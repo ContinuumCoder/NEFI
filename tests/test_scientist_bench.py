@@ -343,6 +343,46 @@ def test_rubric_noise_constants_and_values(tiny_bundles):
     assert broken["mechanism"] == "missing" and broken["error"]
 
 
+def test_rubric_knows_the_mechanism_blocks(tiny_bundles):
+    """A model that writes the mechanism with a block of ``nefi.scientist.mechanisms`` is scored
+    like one that writes it out by hand, and a fitted flash amplitude stands for the gain."""
+    b = tiny_bundles
+    head = '"""m"""\nimport torch\nfrom nefi.scientist.mechanisms import {names}\n'
+    ct_src = (
+        head.format(names="beer_lambert")
+        + 'PARAMS = {"I0": {"init": 1550.0, "min": 1000.0, "max": 3000.0}}\n'
+        + 'def forward(x, p):\n    return beer_lambert(RADON({"mu": x}), p["I0"])\n'
+    )
+    assert check_rubric(b["ct_transmission"].rubric, ct_src, {"I0": 1510.0})["mechanism"] == (
+        "recovered"
+    )
+    blur_src = (
+        head.format(names="affine_response, separable_gaussian_blur")
+        + 'PARAMS = {"sigma_psf": {"init": 3.0, "min": 0.5, "max": 6.0},\n'
+        + '          "gain": {"init": 1.2, "min": 0.5, "max": 3.0},\n'
+        + '          "offset": {"init": 0.05, "min": -0.1, "max": 0.3}}\n'
+        + "def forward(x, p):\n"
+        + '    y = separable_gaussian_blur(x, p["sigma_psf"], padding="replicate")\n'
+        + '    return affine_response(y, p["gain"], p["offset"])\n'
+    )
+    truth = {"sigma_psf": 1.8, "gain": 1.3, "offset": 0.05}
+    assert check_rubric(b["camera_blur"].rubric, blur_src, truth)["mechanism"] == "recovered"
+    off = check_rubric(b["camera_blur"].rubric, blur_src, {**truth, "sigma_psf": 1.15})
+    assert off["mechanism"] == "partial"  # the block is there, the width is not the true one
+    thermal_src = (
+        '"""m"""\nimport torch\n'
+        + 'PARAMS = {"amp": {"init": 50.0, "min": 20.0, "max": 80.0},\n'
+        + '          "sigma_psf": {"init": 1.0, "min": 0.3, "max": 3.0}}\n'
+        + "def forward(x, p):\n"
+        + '    y = (p["amp"] / 50.0) * HEAT({"alpha": x[..., None]})\n'
+        + "    return torch.nn.functional.conv2d(y[:, None], kernel(p), padding=3)[:, 0]\n"
+    )
+    rub = b["thermal_psf"].rubric
+    fitted = {"amp": 42.5, "sigma_psf": 1.25}  # 0.85 × the stated 50 K
+    assert check_rubric(rub, thermal_src, fitted)["mechanism"] == "recovered"
+    assert check_rubric(rub, thermal_src, {**fitted, "amp": 50.0})["mechanism"] == "partial"
+
+
 def test_source_facts():
     f = source_facts(
         'NOISE = "Poisson"\nPARAMS = {"a": {"min": 0, "max": 1}}\nZ = (1.0, 2)\nN = 3\n'

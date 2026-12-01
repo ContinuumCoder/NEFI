@@ -6,7 +6,12 @@ The sandbox (:func:`nefi.scientist.sandbox.run`) starts this module in a fresh p
 1. applies its resource limits, loads the public part of the task (never ``hidden.*``) and the
    model file (validated again, executed with restricted builtins);
 2. builds ``Measurement(y, mask = observed & ~holdout, noise_std = σ)`` with σ known or estimated
-   from all observed entries (:func:`data_sigma`, the same for every model), wraps
+   from all observed entries (:func:`data_noise`, the same for every model: on a task whose
+   noise is not known, the noise map of the data, σ per entry from the local level, which is
+   then the reference of every χ, the structure score and the acceptance whatever the model's
+   ``NOISE``; the map never weights the fit: ``NOISE = "auto"`` fits with nefi's single global
+   estimate of the noise level when the map varies over the entries), registers the
+   measurement as the recording of ``data_stat`` (:mod:`nefi.scientist.data_context`), wraps
    ``forward(x, p)`` and its bounded parameters in
    ``FunctionOperator(NuisanceForward(...), trainable=True)`` and calls
    :func:`nefi.from_forward` with the model's prior, noise model, representation and budget
@@ -62,6 +67,7 @@ import math
 import sys
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +75,7 @@ import numpy as np
 import torch
 
 from ..solve.callbacks import Callback
+from . import data_context
 from .evidence import (
     BEST_STATE_DECISION,
     EvidencePacket,
@@ -105,17 +112,10 @@ WARM_FIELD_TOL = 0.02
 DRY_RUN_THREADS = 4
 
 
-def data_sigma(task: Task) -> tuple[float, str, bool, str]:
-    """The noise level of the data themselves: ``(σ, source, estimated, method)``.
-
-    The task's known σ, else nefi's estimate (:func:`nefi.auto.estimate_noise`) on all observed
-    entries (held-out ones included). It depends on the data only, so every model, baseline and
-    benchmark score of a task uses the same value.
-
-    Example::
-
-        sigma, source, estimated, method = data_sigma(task)   # e.g. 8.7, "estimated (...)"
-    """
+def global_sigma(task: Task) -> tuple[float, str, bool, str]:
+    """The task's known σ, else nefi's single global estimate
+    (:func:`nefi.auto.estimate_noise`, a Laplacian stencil) on all observed entries:
+    ``(σ, source, estimated, method)``."""
     from nefi.auto import estimate_noise
     from nefi.measurement import Measurement
 
@@ -125,6 +125,83 @@ def data_sigma(task: Task) -> tuple[float, str, bool, str]:
     sigma = float(estimate_noise(probe, store=True))
     method = str(probe.meta.get("noise_estimator", "auto"))
     return sigma, f"estimated ({method})", True, method
+
+
+@dataclass
+class DataNoise:
+    """The noise reference of a task's data (:func:`data_noise`).
+
+    Attributes:
+        sigma: one σ (known; else the global estimate, or the RMS of the map).
+        source: where it comes from (``"known"``, ``"estimated (…)"``).
+        estimated: not known.
+        method: the estimator.
+        map: per-entry σ of the data (real-stacked for complex data) on a task whose noise is
+            not known, the shared reference of every χ; ``None`` when the noise is known.
+        nlf: the noise level function behind the map (``None`` when the noise is known).
+    """
+
+    sigma: float
+    source: str
+    estimated: bool
+    method: str
+    map: np.ndarray | None = None
+    nlf: Any = None
+
+    @property
+    def per_entry(self) -> bool:
+        """The map varies over the entries (a non-flat noise level function)."""
+        return self.nlf is not None and not self.nlf.constant
+
+
+def data_noise(task: Task) -> DataNoise:
+    """The noise reference of the data themselves, shared by every model of a task.
+
+    A task with known noise (``noise_std`` or ``noise_model`` set) keeps its σ as before (the
+    known σ, else nefi's global estimate) and has no map. Otherwise the reference is the noise
+    map of the data (:func:`nefi.scientist.noise.estimate_noise_level_function` on all observed
+    entries, held-out ones included; σ per entry from the local level of the data), and
+    ``sigma`` is its RMS; data too small for a noise level function keep nefi's global
+    estimate as a constant map. It depends on the data only, so every model, baseline and
+    benchmark score of a recording uses the same reference.
+
+    Example::
+
+        ref = data_noise(task)
+        ref.map.shape == tuple(task.data.y.shape)      # unknown noise
+        ref.nlf.levels, ref.nlf.sigmas                  # the noise level function
+    """
+    from .noise import estimate_noise_level_function
+
+    if task.data.noise_std is not None or task.data.noise_model is not None:
+        return DataNoise(*global_sigma(task))
+    y_r = _real(task.data.y).double().numpy()
+    obs_r = _expand_mask(task.observed_mask(), bool(task.data.y.is_complex())).numpy()
+    nlf = estimate_noise_level_function(y_r, obs_r)
+    if nlf.fallback:  # nefi's global estimate, exactly as before
+        sigma, source, estimated, method = global_sigma(task)
+        nlf.sigma_constant = sigma
+        nlf.sigmas = np.array([sigma])
+        nlf.global_rms = sigma
+        return DataNoise(sigma, source, estimated, method, np.full(y_r.shape, sigma), nlf)
+    smap = nlf.sigma_map(y_r, obs_r)
+    return DataNoise(float(nlf.global_rms), nlf.source, True, nlf.estimator, smap, nlf)
+
+
+def data_sigma(task: Task) -> tuple[float, str, bool, str]:
+    """The noise level of the data themselves as one number: ``(σ, source, estimated, method)``.
+
+    The task's known σ (or, with a declared noise model, nefi's global estimate); on a task
+    whose noise is not known the RMS of its noise map (:func:`data_noise`), with a source that
+    names the estimator. It depends on the data only, so every model, baseline and benchmark
+    score of a task uses the same value.
+
+    Example::
+
+        sigma, source, estimated, method = data_sigma(task)   # e.g. 4.1, "estimated (...)"
+    """
+    ref = data_noise(task)
+    return ref.sigma, ref.source, ref.estimated, ref.method
 
 
 def experiment_noise(spec_noise: Any, task: Task) -> Any:
@@ -492,6 +569,24 @@ def dry_run_job(workdir: Path, job: Job) -> dict[str, Any]:
     spec = validate(source, model_id=job.model_id)
     level, origin = start_level(spec.prior, len(task.shape))
     info: dict[str, Any] = {"level": level, "level_source": origin}
+    # data_stat reads the recording, at module level and inside forward
+    data_context.set_recording(task.data.y, task.observed_mask(), device="cpu")
+    try:
+        return _dry_run_forward(workdir, job, task, source, spec, level, origin, info)
+    finally:
+        data_context.clear_recording()
+
+
+def _dry_run_forward(
+    workdir: Path,
+    job: Job,
+    task: Task,
+    source: str,
+    spec: ModelSpec,
+    level: float,
+    origin: str,
+    info: dict[str, Any],
+) -> dict[str, Any]:
     try:
         module = load_module(source, filename=f"model_{job.model_id}.py", check=False)
     except Exception as e:  # noqa: BLE001 - reported to the agent
@@ -578,7 +673,7 @@ def dry_run_job(workdir: Path, job: Job) -> dict[str, Any]:
         )
     with torch.no_grad():
         lo, hi = float(y_r.min()), float(y_r.max())
-    return {
+    out = {
         **info,
         "shape": list(y.shape),
         "complex": bool(y.is_complex()),
@@ -586,6 +681,10 @@ def dry_run_job(workdir: Path, job: Job) -> dict[str, Any]:
         "seconds": round(seconds, 4),
         "warnings": warnings,
     }
+    used = data_context.used_stats()
+    if used:
+        out["data_stats"] = [s["call"] for s in used]
+    return out
 
 
 def _apply_limits(limits: dict[str, Any]) -> None:
@@ -643,7 +742,17 @@ def _downsample(xs: list[float], ys: list[float], n: int = 50) -> tuple[list[int
 
 
 def run_job(workdir: Path, job: Job) -> EvidencePacket:
-    """Run one experiment and return its packet (the caller writes it)."""
+    """Run one experiment and return its packet (the caller writes it).
+
+    The task's measurement is the recording of :func:`nefi.scientist.mechanisms.data_stat` while
+    the experiment runs (registered before the model file is imported)."""
+    try:
+        return _run_job(workdir, job)
+    finally:
+        data_context.clear_recording()
+
+
+def _run_job(workdir: Path, job: Job) -> EvidencePacket:
     import nefi
     from nefi.auto import budget_steps
     from nefi.errors import ConfigError
@@ -665,6 +774,7 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         raise ConfigError("tasks with several unknown fields are not supported by the runner yet")
     source = (workdir / job.model_file).read_text()
     spec: ModelSpec = validate(source, model_id=job.model_id)
+    data_context.set_recording(task.data.y, task.observed_mask(), device=device)
     module = load_module(source, filename=f"model_{job.model_id}.py", check=False)
     fwd = module.__dict__.get("forward")
     if not callable(fwd):
@@ -677,18 +787,33 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
     holding = bool(job.holdout and task.holdout.active)
     hold = task.holdout_mask() if job.holdout else torch.zeros_like(observed)
     fit = observed & ~hold
-    sigma, sigma_source, estimated, method = data_sigma(task)
+    ref = data_noise(task)
+    sigma, sigma_source, estimated, method = ref.sigma, ref.source, ref.estimated, ref.method
+    shared = ref.map  # the shared reference of every χ on a task whose noise is not known
     noise = experiment_noise(spec.noise, task)
     signal_noise = isinstance(noise, dict)  # σ per entry: affine / poisson_gaussian
+    weighted = signal_noise
+    # A noise map that varies over the entries is the reference of the evidence, never a weight
+    # of the fit: it is an upper bound where the data have fine structure, and weights from it
+    # would under-fit exactly those regions. NOISE = "auto" ("gaussian", "robust") therefore
+    # fits as nefi does everywhere, with its single global estimate of the noise level, and the
+    # evidence reports the χ under that level beside the χ under the map.
+    one_level = shared is not None and ref.per_entry and not signal_noise
+    fit_sigma = global_sigma(task)[0] if one_level else sigma
     noise_params: dict[str, float] | None = None
     if signal_noise:
         noise_model = str(noise["kind"])
         noise_params = {k: float(v) for k, v in noise.items() if k != "kind"}
     else:
         noise_model = noise if isinstance(noise, str) else "gaussian"
-    noise_std: Any = sigma
+    noise_std: Any = fit_sigma
     if signal_noise:  # the data term weights every entry by σ(|y|) of the data
         noise_std = torch.as_tensor(noise_sigma(noise, _real(y).double()), dtype=torch.float32)
+    # the noise the model is fitted with differs from the shared map: its χ is reported separately
+    report_own = shared is not None and not (
+        noise in ("auto", "gaussian", "robust") and not ref.per_entry
+    )
+    own_sigma = float(noise) if (shared is not None and isinstance(noise, float)) else fit_sigma
     meas = Measurement(
         y.clone(),
         mask=fit.float(),
@@ -717,24 +842,44 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         extent=task.extent,
         prior=spec.prior,
         representation=spec.representation,
-        noise="auto" if signal_noise else noise,
+        noise="auto" if weighted else noise,
         field_name=task.field_name,
         budget=budget,
         name=f"{task.name}/{job.model_id}",
         device=job.device,
         seed=job.seed,
-        discrepancy=False if signal_noise else "auto",
+        discrepancy=False if weighted else "auto",
     )
     callbacks: list[Callback] = []
     auto = problem.meta.setdefault("auto", {})
-    if signal_noise:
+    if weighted:
         weight_data_term(problem)
         callbacks.append(WeightedDiscrepancyStop(WEIGHTED_TAU))
+    if one_level and noise in ("auto", "gaussian"):
+        auto["noise"] = (f"{auto['noise']}; " if auto.get("noise") else "") + (
+            f"fitted with one noise level (σ = {fit_sigma:.4g}, nefi's global estimate); χ, the "
+            "structure score and the acceptance use the noise map of the data "
+            f"({sigma_source}; χ under the one level: chi_*_own_noise)"
+        )
+    elif signal_noise:
         origin = "the model file" if isinstance(spec.noise, dict) else "the task (NOISE = auto)"
         auto["noise"] = (
             f"{noise_label(noise)} from {origin}: weighted least squares mean((y − pred)² / σ²), "
-            "σ per entry from the data; χ uses σ of the final prediction"
+            "σ per entry from the data; "
+            + (
+                "χ, the structure score and the acceptance use the shared noise map of the data "
+                "(χ under this NOISE: chi_*_own_noise)"
+                if shared is not None
+                else "χ uses σ of the final prediction"
+            )
         )
+    elif report_own:
+        auto["noise"] = (f"{auto['noise']}; " if auto.get("noise") else "") + (
+            f"fitted with NOISE = {noise_label(noise)}; χ, the structure score and the "
+            "acceptance use the shared noise map of the data (χ under this NOISE: "
+            "chi_*_own_noise)"
+        )
+    if weighted:
         auto["curriculum"] = (
             f"{auto.get('curriculum', '')}, weighted discrepancy stop (mean (residual / σ)² per "
             f"fitted entry <= {WEIGHTED_TAU**2:g} once annealed)"
@@ -788,6 +933,8 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         if p_.shape != y_r.shape:
             return math.nan
         r = (y_r - p_)[fit_r]
+        if shared is not None:  # the shared map of the evidence
+            return float(torch.mean(r**2 / torch.as_tensor(shared)[fit_r] ** 2))
         if noise_model == "poisson":
             s2 = p_[fit_r].clamp_min(1e-6)
             return float(torch.mean(r**2 / s2))
@@ -828,13 +975,16 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
     slice_axis = None
     if holding and task.holdout.kind == "slices":
         slice_axis = int(task.holdout.axis) % y.ndim  # real-stacked parts are a trailing axis
+    # statistics of the recording the model read (data_stat): each counts as a parameter
+    stats_used = data_context.used_stats()
+    stat_cover = data_context.holdout_coverage(stats_used, hold) if holding else None
     packet = compute_evidence(
         model_id=job.model_id,
         y=y_r,
         pred=pred,
         observed=obs_r,
         holdout=hold_r,
-        sigma=sigma,
+        sigma=own_sigma,
         sigma_source=sigma_source,
         noise_model=noise_model,
         noise_params=noise_params,
@@ -846,19 +996,30 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
         params_at_bound=nuisance.at_bounds(),
         field=field_stats(x),
         run=run,
-        n_params=spec.n_params,
+        n_params=spec.n_params + len(stats_used),
         recon=RECON_FILE,
+        shared_sigma=shared,
+        shared_source=sigma_source,
+        report_own=report_own,
+        data_stats=stats_used,
+        data_stat_holdout_fraction=stat_cover,
     )
 
     # ---- outputs ----------------------------------------------------------------------------
     y_np, p_np = y_r.numpy(), pred.numpy()
     s_map = None
     if packet.ok:
-        s_map = sigma_map(noise_model, p_np, sigma, fit_np, noise_params=noise_params)[0]
+        if shared is not None:
+            s_map = shared
+        else:
+            s_map = sigma_map(noise_model, p_np, sigma, fit_np, noise_params=noise_params)[0]
         z = np.where(obs_r.numpy(), (y_np - p_np) / s_map, np.nan)
     else:
         z = None
-    per_entry = s_map is not None and noise_model not in ("auto", "gaussian", "robust")
+    if shared is not None:  # the screen weighs the residual with the shared map
+        per_entry = s_map is not None and ref.per_entry
+    else:
+        per_entry = s_map is not None and noise_model not in ("auto", "gaussian", "robust")
     np.savez_compressed(
         workdir / RECON_FILE,
         field=x.numpy(),
@@ -887,7 +1048,7 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
             yf = y_r[fit_r]
             saturated = float(torch.mean(yf - torch.xlogy(yf, yf))) if yf.numel() else 0.0
             curve, curve_kind = [2.0 * (v - saturated) for v in run.loss_curve], "deviance"
-        elif signal_noise:  # the weighted data term is the mean (residual / σ)² itself
+        elif weighted:  # the weighted data term is the mean (residual / σ)² itself
             curve, curve_kind = list(run.loss_curve), "chi2"
         try:
             packet.figures = _figures(
@@ -900,7 +1061,7 @@ def run_job(workdir: Path, job: Job) -> EvidencePacket:
                 hold_r.numpy(),
                 complex_data,
                 run,
-                sigma if noise_model in ("auto", "gaussian") else None,
+                own_sigma if noise_model in ("auto", "gaussian") else None,
                 title=f"{task.name} · {job.model_id}",
                 normalized_curve=curve,
                 curve_kind=curve_kind,

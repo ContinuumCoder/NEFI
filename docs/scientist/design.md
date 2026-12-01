@@ -33,7 +33,9 @@ nefi/scientist/
                     #   a dry run evaluates the forward once instead
   evidence.py       # EvidencePacket, ResidualStats, score / acceptance / verdict, data statistics, figures
   screening.py      # residual screening: candidate corrections fitted to a stored residual (§13)
-  mechanisms.py     # tested building blocks a model file may import (§13)
+  mechanisms.py     # tested building blocks a model file may import (§13), data_stat (v2.2)
+  noise.py          # the noise level function of the data: the shared noise map (v2.2)
+  data_context.py   # the recording data_stat reads, registered by the runner and the transfer
   llm.py            # LLMBackend protocol; Completion, Usage; AnthropicBackend; MockBackend; ReplayBackend
   prompts.py        # system prompt (protocol + nefi cheat sheet), task prompt, stage messages, PROTOCOL.md
   session.py        # Session: the persisted run directory both drivers use; SessionConfig; Outcome
@@ -980,3 +982,78 @@ same contract.
   the data term and the prior, not only the weighting; and, for external agents, a polish can
   take more than ten minutes (run it in the background when the shell tool has a foreground
   limit) and scratch files in a shared directory carry the run's name as a prefix.
+
+### v2.2: a shared noise map, and statistics of the measurement in a model file
+
+Two gaps of the recorded tasks remained after v2.1. A single global σ was the reference of
+every χ on tasks whose noise is not known, although structure inflates a stencil estimate and
+the noise of most instruments depends on the signal; the v2.1 advice to pass a hand-read σ as
+`NOISE` is withdrawn. And a model file could not use what the data say directly about a
+quantity that changes from projection to projection, so a source output that drifts and steps
+was parametrized by harmonics fitted to one scan, which did not hold on the second scan.
+
+**The shared noise map** (`nefi/scientist/noise.py`, `runner.data_noise`). On a task without
+`noise_std` and `noise_model`, `estimate_noise_level_function(y, observed)` estimates σ as a
+function of the local signal level from the measurement alone, on all observed entries
+(held-out ones included). For every axis of at least 8 samples it takes a difference along that
+axis that cancels smooth structure — the 7-point sixth difference `(1, −6, 15, −20, 15, −6,
+1)/sqrt(924)` on axes of at least 32 samples, the 5-point fourth difference `(1, −4, 6, −4,
+1)/sqrt(70)` on axes of at least 16, the second difference `(1, −2, 1)/sqrt(6)` otherwise — and
+the mean of the data over the stencil as the level; the entries are
+binned by level into quantile bins (`min(12, n // 256)` for `n` entries per axis); in each bin
+σ is the MAD estimate per axis and the bin takes the minimum over the axes, the axis along
+which the signal is smoothest; the per-bin values are smoothed by a 3-bin running median and
+interpolated linearly in the level (constant beyond the ends). Integer-valued data never go
+below 1/sqrt(12). The curve is constant when it is flat within its own uncertainty: with the
+standard error `1.17·σ_b/sqrt(n_b)` of a MAD estimate, a chi-square of the bins about their
+weighted mean of at most `dof + 3·sqrt(2·dof)`. Data with fewer than 256 entries per axis keep
+nefi's global estimate as a constant map. `sigma_map(y)` gives σ per entry from the local level
+of the data, so it depends on no model. The estimate is an upper bound where the signal has
+structure finer than the sampling.
+
+The map is the reference of every χ on such tasks: `chi_fit`, `chi_holdout`, `chi_slices`, the
+residual statistics and the structure score (residuals over the map), the score and the
+acceptance, the stored `sigma` (the map's RMS over the fitted entries), the weights of the
+screen (`recon.npz` holds the map as `sigma_map`), `predictive_chi` of the benchmark
+(`evaluate.reference_sigma`), the direct human baselines and the fixed model files.
+`data_sigma` returns the map's RMS with a source that names the estimator. The map judges the
+fit and never weights it: where the data have fine structure it is an upper bound, and weights
+from it under-fit exactly those regions (on the lotus-root sinogram a map-weighted fit of the
+reference model lost 6 dB against the label). `NOISE = "auto"` therefore fits as nefi does
+everywhere, by least squares with one noise level and the discrepancy stop: nefi's single
+global estimate when the map varies over the entries, the constant of the map otherwise. Any
+`NOISE` decides only how the model is fitted, and the packet reports the χ under the fitted
+noise as `own_noise`, `sigma_own_noise`, `chi_fit_own_noise`, `chi_holdout_own_noise` (for
+`"auto"` on a varying map: the χ under the one level), never used for acceptance, so models
+compare on one scale and none can loosen its own test. A model that wants a weighted fit
+declares a signal-dependent `NOISE` read off the noise level function. Tasks with known noise give the same evidence as before. The transfer test
+estimates the map of the SECOND recording from that recording: a reinverted recording is a task
+of its own, and in prediction-only mode `transfer.recording_sigma` estimates it on the
+predicted views. `inspect_data` reports `noise.level_function` (levels, sigmas, counts,
+constant flag), `noise.global_rms`, the old Laplacian value `noise.laplacian_sigma`, and
+`noise.by_level` / `by_level_fits` from the new curve.
+
+**Statistics of the measurement** (`mechanisms.data_stat`, `nefi/scientist/data_context.py`).
+`data_stat(stat, per, *, axis=None, edges=None, index=None)` returns one value per slice along
+axis `per` of the current recording's measurement: the mean, median, min or max over the other
+axes and observed entries, restricted along `axis` to the first and last `edges` indices or to
+`index=(lo, hi)` (negative values count from the end). The values are constants on the device
+and dtype of the experiment (or of `like=`), cached per recording and argument set. The process
+that runs a model file registers the recording before the file is imported: the experiment and
+the polish runs (`runner.run_job`), the dry run of a proposal (`runner.dry_run_job`, which
+reports a slice without observed entries in the region and any other error), the fixed model
+files of the benchmark (the same runner), and the transfer test, whose recording is the second
+one (reinverted through the runner, or, in prediction-only mode, the predicted views of each
+batch, `predict_sandboxed(recordings=…)`). Outside these it raises. Hold-out rule: a statistic
+uses every observed entry, held-out ones included, so a held-out slice gets the value of its
+own region; the evidence lists the statistics a model used (`data_stats`) and the share of the
+held-out entries inside their regions (`data_stat_holdout_fraction`). Each distinct statistic
+counts as one parameter (`n_params`, the 0.02 term of the score), at most four per model. The
+static check needs no change (the blocks of `mechanisms` are importable by name), and
+`BLOCKS` lists `data_stat`. The screen tests the idea with `border_axis{a}`: every slice
+along `a` rescaled by data / prediction over its first and last 5 % along the last other axis
+of at least 8 entries (at least two entries each side), with the `data_stat` call that models it in its description. The walnut
+reference model reads its per-projection open-beam levels with `data_stat("mean", per=0,
+axis=1, edges=4)` instead of constants written by the task generator, so the same file follows
+the second scan; the CT rubric records a `data_stat` call as an open-beam level read off the
+data.

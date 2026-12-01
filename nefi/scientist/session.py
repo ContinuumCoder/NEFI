@@ -224,6 +224,8 @@ def dry_run_view(res: DryRunResult) -> dict[str, Any]:
         rng = info.get("range") or []
         out["output_range"] = [_num(v) for v in rng]
         out["forward_seconds"] = info.get("seconds")
+        if info.get("data_stats"):
+            out["data_stats"] = list(info["data_stats"])
         if info.get("warnings"):
             out["warnings"] = list(info["warnings"])
     else:
@@ -1042,10 +1044,25 @@ class Session:
     def inspect(self) -> dict[str, Any]:
         """Statistics and thumbnails of the measurement (``figures/data_*.png``)."""
         from .mechanisms import affine_noise_from_levels, poisson_gaussian_from_levels
+        from .runner import data_noise
 
         task = self.task
         summary = task.summary()
         stats = data_summary(task.data.y, task.observed_mask(), noise_std=task.data.noise_std)
+        if task.data.noise_std is None and task.data.noise_model is None:
+            # the noise level function every χ of this task uses, and the old global value
+            ref = data_noise(task)
+            noise = stats.setdefault("noise", {})
+            noise["laplacian_sigma"] = noise.get("estimated_sigma")
+            noise["estimated_sigma"] = ref.sigma
+            noise["estimator"] = ref.method
+            noise["global_rms"] = ref.sigma
+            if ref.nlf is not None:
+                noise["level_function"] = {
+                    k: v for k, v in ref.nlf.summary().items() if k != "global_rms"
+                }
+                if not ref.nlf.fallback:  # too few entries: the coarse by_level stays
+                    noise["by_level"] = ref.nlf.rows()
         levels = (stats.get("noise") or {}).get("by_level") or []
         fits = {
             "affine": affine_noise_from_levels(levels),

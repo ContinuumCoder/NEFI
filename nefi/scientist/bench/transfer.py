@@ -19,7 +19,13 @@ second recording of the same instrument; the predictive χ there is the discover
 * ``predict`` (lotus): no new fit. The field and every parameter fitted on the task predict the
   projections of the same scan that the task never used: the model's projector is rebuilt at
   their angles (:func:`set_fanbeam_angles`) and the forward is evaluated in a sandboxed process
-  (:func:`predict_sandboxed`); χ uses the task's σ.
+  (:func:`predict_sandboxed`, with ``data_stat`` reading the predicted views of the second
+  recording); χ uses that recording's own noise map when the task's noise is not known
+  (:func:`recording_sigma`), else the task's σ.
+
+The reinverted recording is a task of its own, so its χ use ITS noise map, estimated from its
+data (:func:`nefi.scientist.runner.data_noise`), and ``data_stat`` in a model file reads its
+data.
 
 =========================  ==========  ======================================================
 task                       mode        second recording (:data:`SECOND_RECORDINGS`)
@@ -569,21 +575,32 @@ def _predict_job(workdir: Path, job: Mapping[str, Any]) -> np.ndarray:
     torch.use_deterministic_algorithms(True, warn_only=True)
     dev = resolve_device(job.get("device", "auto"))
     x = torch.as_tensor(np.load(workdir / job["field_file"]), dtype=torch.float32, device=dev)
+    from .. import data_context
+
     params = {str(k): float(v) for k, v in (job.get("params") or {}).items()}
+    data_files = list(job.get("data_files") or [])
     out = []
     for i, name in enumerate(job["models"]):
         src = (workdir / name).read_text()
         spec = validate(src)
-        module = load_module(src, filename=f"model_transfer{i}.py", check=False)
-        fwd = module.__dict__.get("forward")
-        if not callable(fwd):
-            raise ConfigError("the model file does not define a callable forward(x, p)")
-        p = {
-            k: torch.tensor(params.get(k, s.init), dtype=torch.float32, device=dev)
-            for k, s in spec.params.items()
-        }
-        with torch.no_grad():
-            y = fwd(x, p)
+        rec = data_files[i] if i < len(data_files) else None
+        if rec:  # the second recording's views: what data_stat reads in this file
+            data_context.set_recording(np.load(workdir / rec), device=dev)
+        else:
+            data_context.clear_recording()
+        try:
+            module = load_module(src, filename=f"model_transfer{i}.py", check=False)
+            fwd = module.__dict__.get("forward")
+            if not callable(fwd):
+                raise ConfigError("the model file does not define a callable forward(x, p)")
+            p = {
+                k: torch.tensor(params.get(k, s.init), dtype=torch.float32, device=dev)
+                for k, s in spec.params.items()
+            }
+            with torch.no_grad():
+                y = fwd(x, p)
+        finally:
+            data_context.clear_recording()
         y = torch.view_as_real(y) if y.is_complex() else y
         out.append(y.detach().double().cpu().numpy())
     return np.stack(out)
@@ -631,13 +648,16 @@ def predict_sandboxed(
     *,
     device: str = "auto",
     timeout: float = PREDICT_TIMEOUT,
+    recordings: Sequence[Any] | None = None,
 ) -> np.ndarray:
     """``forward(field, params)`` of every model file in ``sources``, in a separate process.
 
     The same layers as an experiment (:mod:`nefi.scientist.sandbox`): the static allow-list is
     checked before anything starts, the process gets the runner's minimal environment, its own
     process group, CPU-time and file-size limits and a wall-clock timeout, and loads each file
-    with restricted builtins and the import guard.
+    with restricted builtins and the import guard. ``recordings[i]`` (an array of the shape
+    file ``i`` predicts; every entry observed) is the recording ``data_stat`` reads while file
+    ``i`` is loaded and evaluated; without it ``data_stat`` raises.
 
     Returns:
         ``(len(sources), *prediction shape)`` float64.
@@ -661,9 +681,15 @@ def predict_sandboxed(
         (work / name).write_text(src)
         models.append(name)
     np.save(work / "field.npy", np.asarray(field_values, dtype=np.float32))
+    data_files: list[str | None] = [None] * len(models)
+    for i, rec in enumerate(recordings or []):
+        if i < len(models) and rec is not None:
+            data_files[i] = f"recording_b{i}.npy"
+            np.save(work / data_files[i], np.asarray(rec, dtype=np.float64))
     lim = SandboxLimits(timeout=float(timeout))
     job = {
         "models": models,
+        "data_files": data_files,
         "field_file": "field.npy",
         "params": {str(k): float(v) for k, v in (params or {}).items()},
         "device": str(device),
@@ -817,6 +843,21 @@ def _sigma(task: Any) -> float:
     return float(np.mean(reference_sigma(task)))
 
 
+def recording_sigma(first: Any, data: np.ndarray) -> tuple[np.ndarray | float, str]:
+    """The σ of the predictive χ on the views of a second recording (``predict`` mode): when
+    the task's noise is not known, the noise map of THAT recording, estimated from its own
+    data (:func:`nefi.scientist.noise.estimate_noise_level_function` over every batch of
+    views; σ per entry from the local level); otherwise the task's reference σ as before.
+    Returns ``(σ, source)``."""
+    from ..noise import estimate_noise_level_function
+
+    if first.data.noise_std is not None or first.data.noise_model is not None:
+        return _sigma(first), "the task's reference σ"
+    d = np.asarray(data, dtype=np.float64)
+    nlf = estimate_noise_level_function(d)
+    return nlf.sigma_map(d), f"the second recording's own {nlf.source}"
+
+
 def _predict(
     source: str | None,
     fitted: Mapping[str, float],
@@ -853,7 +894,13 @@ def _predict(
                 )
             sources.append(s)
         pred = predict_sandboxed(
-            sources, fitted, field_values, out / "predict", device=device, timeout=timeout
+            sources,
+            fitted,
+            field_values,
+            out / "predict",
+            device=device,
+            timeout=timeout,
+            recordings=list(views.data),  # data_stat of batch b reads the views of batch b
         )
         record = {"per_scan": [], "dropped": dropped, "angles_replaced": aimed}
     if pred.shape != views.data.shape:
@@ -861,7 +908,8 @@ def _predict(
             f"the model predicts {tuple(pred.shape[1:])} per batch of views, the recording has "
             f"{tuple(views.data.shape[1:])}"
         )
-    sigma = _sigma(first)
+    sigma, sigma_text = recording_sigma(first, views.data)
+    record["sigma_ref_source"] = sigma_text
     r = (views.data - pred) / sigma
     if not np.isfinite(r).all():
         raise TransferError("the prediction has non-finite values")
@@ -885,7 +933,7 @@ def _predict(
         "transfer_chi_batches": [float(np.sqrt(np.mean(r[b] ** 2))) for b in range(r.shape[0])],
         "transfer_worst_views": [{"view": v, "batch": b, "chi": c} for c, v, b in worst],
         "n_views": int(views.data.shape[0] * views.data.shape[1]),
-        "sigma_ref": sigma,
+        "sigma_ref": float(np.mean(sigma)),
         "params": {str(k): float(v) for k, v in (fitted or {}).items()},
         "predict_seconds": time.perf_counter() - t0,
         **record,
@@ -1167,6 +1215,7 @@ __all__ = [
     "per_scan_names",
     "predict_sandboxed",
     "read_params",
+    "recording_sigma",
     "run_condition",
     "second_recording_for",
     "set_fanbeam_angles",

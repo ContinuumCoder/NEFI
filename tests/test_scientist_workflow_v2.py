@@ -246,8 +246,10 @@ def test_screen_recovers_a_planted_drift_on_held_out_frames():
     y = y + 0.002 * rng.standard_normal(p.shape)
     hold = HoldoutSpec(kind="slices", axis=0, every=4).mask(p.shape).numpy()
     r = screen(_recon(y, p, 0.002, hold=hold, slice_axis=0))
-    assert r["best"] == "drift_poly" and r["baseline"]["slice_axis"] == 0
+    # a per-frame gain is also read off each frame's border (border_axis0, data_stat)
+    assert r["best"] in ("drift_poly", "border_axis0") and r["baseline"]["slice_axis"] == 0
     by = {x["name"]: x for x in r["candidates"]}
+    assert min(r["candidates"].index(by[n]) for n in ("drift_poly", "border_axis0")) == 0
     c = by["drift_poly"]["coefficients"]
     assert np.allclose(c["gain_drift"], coeffs, atol=2e-3) and abs(c["gain"] - 1.0) < 2e-3
     assert by["drift_poly"]["removed_holdout"] > 0.95
@@ -1030,7 +1032,7 @@ def test_protocol_states_the_dry_run_and_the_campaign_lessons():
         "excess sharpness along the detector",  # the CT atlas row
         "fits a NEGATIVE blur",
         "scan the TV",  # a strong default TV and the screen's sharpening
-        "`noise.by_level` at its lowest level",  # an inflated σ estimate
+        "is an upper bound where the data have structure finer",  # the shared noise map
         "stopped above the floor",  # warm starts from a model at the noise floor
         "balance between the data term and the prior",  # a NOISE dict
     ):

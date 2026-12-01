@@ -38,6 +38,10 @@ block                                            physics and parameters
 ``affine_noise(level, a, b)``,                   σ per entry of the signal-dependent ``NOISE``
 ``poisson_gaussian_noise(level, gain, read)``    dicts; ``*_from_levels(by_level)`` read their
                                                  numbers off ``noise.by_level`` of ``inspect_data``
+``data_stat(stat, per, axis, edges, index)``     a statistic of the measurement per slice (mean,
+                                                 median, min, max over a region), a constant that
+                                                 follows the recording: the open-beam level of
+                                                 every projection off bins that see no object
 ===============================================  ===================================================
 
 ``drift_basis(n, k, basis)`` is the basis of :func:`per_slice_drift`; the residual screening
@@ -64,6 +68,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+
+from . import data_context as _data_context
 
 #: padding modes of the convolutions (``"zeros"`` treats the outside as dark)
 PADDINGS: tuple[str, ...] = ("replicate", "reflect", "zeros", "circular")
@@ -609,6 +615,55 @@ def poisson_gaussian_from_levels(by_level: Any) -> dict[str, Any] | None:
     }
 
 
+# =============================================================================================
+# statistics of the measurement
+# =============================================================================================
+def data_stat(
+    stat: str,
+    per: int,
+    *,
+    axis: int | None = None,
+    edges: int | None = None,
+    index: Sequence[int] | None = None,
+    like: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """A statistic of the measurement of the current recording, one value per slice.
+
+    A quantity that changes from slice to slice without a law (the source output of every
+    projection, the dark level of every frame) can be read off the data where the data see it
+    directly, instead of being parametrized: a parametrization fitted to one recording need not
+    hold on another, a statistic follows the recording.
+
+    Args:
+        stat: ``"mean"``, ``"median"``, ``"min"`` or ``"max"``.
+        per: the slice axis; the result has one value per index along it.
+        axis: an axis (not ``per``) along which the region is restricted, with
+        edges: the first and last ``edges`` indices along ``axis`` (e.g. the outer detector bins,
+            which see no object), or
+        index: ``(lo, hi)``: indices ``lo … hi − 1`` along ``axis`` (negative values count from
+            the end). Without ``axis`` the whole slice is used.
+        like: a tensor whose device and dtype the result takes (default: those of the
+            experiment).
+
+    The reduction runs over every other axis and over observed entries only, held-out ones
+    included (the statistic of a held-out slice comes from that slice's own region). The values
+    are constants (no gradient), cached per recording; call it at module level or inside
+    ``forward``. During a transfer the recording is the second one, so the values follow it.
+    The evidence lists the statistics a model used and the share of the held-out entries inside
+    their regions; each distinct statistic counts as one parameter in the score, and a model may
+    use at most four. It raises outside an experiment and when a slice has no observed entry in
+    the region (the dry run of a proposal reports both).
+
+    Example::
+
+        I0 = data_stat("mean", per=0, axis=1, edges=4)        # open beam of every projection
+
+        def forward(x, p):
+            return beer_lambert(FANBEAM({"mu": x}), I0.to(x)[:, None])
+    """
+    return _data_context.statistic(stat, per, axis=axis, edges=edges, index=index, like=like)
+
+
 #: the blocks a model file may import (the cheat sheet lists them)
 BLOCKS: tuple[str, ...] = (
     "affine_response",
@@ -625,6 +680,7 @@ BLOCKS: tuple[str, ...] = (
     "poisson_gaussian_noise",
     "affine_noise_from_levels",
     "poisson_gaussian_from_levels",
+    "data_stat",
 )
 
 __all__ = ["BLOCKS", "DRIFT_BASES", "PADDINGS", *BLOCKS]

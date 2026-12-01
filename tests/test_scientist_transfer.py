@@ -9,7 +9,6 @@ recorded second recordings are only read by the ``slow`` tests, which skip witho
 
 from __future__ import annotations
 
-import ast
 import dataclasses
 import json
 import math
@@ -264,15 +263,20 @@ def test_walnut_second_recording_from_a_dense_scan(walnut_pair):
     assert first.known["angles_deg"][:2] == [0.0, -30.0]
     assert "36-projection scan" in second.meta["recording"]
     assert second.holdout == first.holdout and second.shape == first.shape
+    from nefi.scientist import data_context
+
     for src in (second.literal_source, second.oracle_source):
-        op = load_module(src, filename="model_second.py").FANBEAM
+        with data_context.recording(second.y):
+            mod = load_module(src, filename="model_second.py")
+        op = mod.FANBEAM
         np.testing.assert_allclose(np.degrees(op.angles.numpy()), second.known["angles_deg"])
     # the reference reads the open-beam level of this scan's projections off its outer bins
-    tree = ast.parse(second.oracle_source)
-    i0 = next(ast.literal_eval(s.value) for s in tree.body
-              if isinstance(s, ast.Assign) and s.targets[0].id == "I0_PER_VIEW")  # fmt: skip
+    # (data_stat on the recording it runs on: the same file follows either scan)
     y = second.y.double().numpy()
+    i0 = mod.I0_PER_VIEW.double().numpy()
     np.testing.assert_allclose(i0, 0.5 * (y[:, 0] + y[:, -1]), rtol=1e-5)
+    tail = [s.oracle_source.split("N = ")[1].split("I0_PER_VIEW")[1] for s in (first, second)]
+    assert tail[0] == tail[1]
     # the task's own sources are unchanged: the angle expression of the brief
     assert "angles_deg=[-30.0 * k for k in range(12)]" in first.oracle_source
     assert "angles_deg=[-10.0 - 30.0 * k for k in range(12)]" in second.oracle_source
