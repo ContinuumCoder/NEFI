@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -340,7 +341,7 @@ class CTSetup:
     n_det: int
     pitch: float
     m: torch.Tensor  # (views, n_det) log-transformed data (line integrals)
-    i0: float | None  # the reading taken as unattenuated (readings only)
+    i0: float | torch.Tensor | None  # the reading taken as unattenuated (readings only)
     fit_views: list[int]
     device: torch.device
 
@@ -374,7 +375,13 @@ def ct_setup(task: Task, device: str | torch.device = "auto") -> CTSetup:
     """The geometry of the brief (``task.data.known``) and the log-transformed data: readings
     become ``m = log(I0 / reading)`` with ``I0`` the largest fitted reading (the walnut dataset's
     own convention: the maximum reading as the open beam, no dark correction); exported
-    projections are used as they are."""
+    projections are used as they are.
+
+    With the environment variable ``NEFI_CT_OPEN_BEAM=per_view`` the open beam of readings is
+    read for every projection from the measurement itself: the mean of the four detector bins at
+    each end of the row, beside the object's shadow (``I0`` then has the shape ``(views, 1)``).
+    This is the per-recording reading of the source intensity that the transfer test applies to
+    every method on raw-intensity CT."""
     k = task.data.known
     need = ("grid", "pixel_mm", "angles_deg", "fod_mm", "fdd_mm", "n_bins", "bin_pitch_mm")
     missing = [key for key in need if key not in k]
@@ -387,7 +394,10 @@ def ct_setup(task: Task, device: str | torch.device = "auto") -> CTSetup:
     fit_views = _whole_slices(fit)
     if len(fit_views) < 2:
         raise ConfigError("the CT methods need at least two fully fitted projections")
-    if _ct_readings(task):
+    if _ct_readings(task) and os.environ.get("NEFI_CT_OPEN_BEAM", "max") == "per_view":
+        i0 = torch.cat([y[:, :4], y[:, -4:]], dim=1).mean(dim=1, keepdim=True)
+        m = torch.log(i0 / y.clamp_min(1e-6))
+    elif _ct_readings(task):
         i0 = float(y[fit].max())
         m = torch.log(i0 / y.clamp_min(1e-6))
     else:
@@ -639,7 +649,9 @@ def _run_ct(name: str, task: Task, device: Any) -> tuple[np.ndarray, np.ndarray,
     t0 = time.perf_counter()
     values: dict[str, Any] = {
         "data": "readings, m = log(I0 / reading)" if setup.i0 is not None else "projections",
-        "I0": setup.i0,
+        "I0": "per projection, mean of 4 bins at each end of the row"
+        if torch.is_tensor(setup.i0)
+        else setup.i0,
         "fitted_views": len(setup.fit_views),
         "geometry": "nominal (no detector shift, tilt or angle offset)",
     }
